@@ -278,6 +278,22 @@ wt_create() { # <key> <branch> — worktree add -b from origin/$BASE_BRANCH; ech
   printf '%s\n' "$wt"
 }
 
+# wt_ensure <key> <branch> — reuse the existing worktree or re-attach one to
+# the (already existing) branch; echoes the path. Used by resumable phase-b.
+wt_ensure() {
+  [ $# -eq 2 ] || die "usage: wt_ensure <key> <branch>"
+  : "${PROJECT_PATH:?wt_ensure: PROJECT_PATH must be set}"
+  local wt
+  wt="$(wt_path "$1")"
+  if [ -d "$wt" ]; then
+    printf '%s\n' "$wt"
+    return 0
+  fi
+  git -C "$PROJECT_PATH" worktree add "$wt" "$2" >/dev/null ||
+    die "wt_ensure: cannot attach a worktree to branch $2"
+  printf '%s\n' "$wt"
+}
+
 # wt_cleanup <key> <branch> — remove the worktree; also delete the run's own
 # branch, but ONLY while it has no commits beyond origin/$BASE_BRANCH (the
 # gate-fail path, before anything was committed) — see SPEC §12. A branch
@@ -370,6 +386,19 @@ contract_jq_verdict() { # §6.1
 
 contract_jq_resolve() { # resolve_finding output (SPEC §4)
   printf '%s' '(.changed | type == "boolean") and (.notes | type == "string")'
+}
+
+contract_jq_lanes() { # §6.2
+  printf '%s' '(.fix_now | type == "array") and (.ack | type == "array")
+    and (.escalate | type == "array")
+    and all(.fix_now[]; (.fingerprint | type == "string")
+      and (.path | type == "string") and (.line | type == "number")
+      and (.severity | IN("critical", "major", "minor"))
+      and (.fix_prompt | type == "string"))
+    and all(.ack[]; (.fingerprint | type == "string")
+      and (.comment_id | type == "number") and (.reply | type == "string"))
+    and all(.escalate[]; (.fingerprint | type == "string")
+      and (.reason | type == "string"))'
 }
 
 # ---------------------------------------------------------------- tracker ---
