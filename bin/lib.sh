@@ -38,6 +38,20 @@ fixsmith_root() { # repo root; override with FIXSMITH_ROOT if cwd has moved
   fi
 }
 
+require_env() { # <var>... — die when any is unset or empty
+  local v
+  for v in "$@"; do
+    [ -n "${!v:-}" ] || die "required configuration is unset: $v (see .env.example)"
+  done
+}
+
+_abspath() { # <path> → absolute path (textual, no symlink resolution)
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$(pwd)" "$1" ;;
+  esac
+}
+
 # ---------------------------------------------------------------- hashing ---
 
 _sha1() {
@@ -243,11 +257,71 @@ rr_budget_exceeded() { # exit 0 iff budget.usd_spent > BUDGET_USD_PER_RUN
     '.budget.usd_spent > $cap' "$(rr__file)" >/dev/null
 }
 
+# ---------------------------------------------------------------- worktree --
+
+# Worktrees of the target repo live at state/<KEY>/wt (SPEC §5 step 3).
+
+wt_path() { # <key> → absolute worktree path
+  [ $# -eq 1 ] || die "usage: wt_path <key>"
+  printf '%s/wt\n' "$(_abspath "$(dirname "$(rr_path "$1")")")"
+}
+
+wt_create() { # <key> <branch> — worktree add -b from origin/$BASE_BRANCH; echoes path
+  [ $# -eq 2 ] || die "usage: wt_create <key> <branch>"
+  : "${PROJECT_PATH:?wt_create: PROJECT_PATH must be set}"
+  : "${BASE_BRANCH:?wt_create: BASE_BRANCH must be set}"
+  local wt
+  wt="$(wt_path "$1")"
+  [ -e "$wt" ] && die "wt_create: worktree path already exists: $wt"
+  git -C "$PROJECT_PATH" worktree add -b "$2" "$wt" "origin/$BASE_BRANCH" >/dev/null ||
+    die "wt_create: git worktree add failed for branch $2"
+  printf '%s\n' "$wt"
+}
+
+# wt_cleanup <key> <branch> — remove the worktree; also delete the run's own
+# branch, but ONLY while it has no commits beyond origin/$BASE_BRANCH (the
+# gate-fail path, before anything was committed) — see SPEC §12. A branch
+# with unique commits is never deleted.
+wt_cleanup() {
+  [ $# -eq 2 ] || die "usage: wt_cleanup <key> <branch>"
+  local wt tip base
+  wt="$(wt_path "$1")"
+  if [ -d "$wt" ]; then
+    git -C "$PROJECT_PATH" worktree remove --force "$wt" >/dev/null 2>&1 ||
+      log "WARN: could not remove worktree $wt"
+  fi
+  if git -C "$PROJECT_PATH" show-ref --verify --quiet "refs/heads/$2"; then
+    tip="$(git -C "$PROJECT_PATH" rev-parse "refs/heads/$2")"
+    base="$(git -C "$PROJECT_PATH" rev-parse "origin/$BASE_BRANCH")"
+    if [ "$tip" = "$base" ]; then
+      git -C "$PROJECT_PATH" branch -D "$2" >/dev/null 2>&1 ||
+        log "WARN: could not delete branch $2"
+    else
+      log "wt_cleanup: keeping branch $2 (it has unique commits)"
+    fi
+  fi
+}
+
 # --------------------------------------------------------------- gh / esc ---
 
-gh_pr_comment() { # <pr-number> <body>
-  [ $# -eq 2 ] || die "usage: gh_pr_comment <pr-number> <body>"
-  side_effect gh pr comment "$1" --body "$2"
+gh_repo() { # → org/repo for -R; validated up front by require_env in phase-a
+  printf '%s/%s' "${GITHUB_ORG:-}" "${GITHUB_REPO:-}"
+}
+
+gh_pr_list_open() { # <head-branch> → count of open PRs (read-only, DRY_RUN-safe)
+  [ $# -eq 1 ] || die "usage: gh_pr_list_open <head-branch>"
+  gh pr list -R "$(gh_repo)" --head "$1" --state open --json number --jq 'length'
+}
+
+gh_pr_create() { # <base> <head> <title> <body> → PR URL on stdout ("" in DRY_RUN)
+  [ $# -eq 4 ] || die "usage: gh_pr_create <base> <head> <title> <body>"
+  side_effect gh pr create --draft --base "$1" --head "$2" \
+    --title "$3" --body "$4" -R "$(gh_repo)"
+}
+
+gh_pr_comment() { # <pr-number-or-url> <body>
+  [ $# -eq 2 ] || die "usage: gh_pr_comment <pr-number-or-url> <body>"
+  side_effect gh pr comment "$1" --body "$2" -R "$(gh_repo)"
 }
 
 # escalate <reason> — terminal, loud (SPEC §5): record reason in run.json,
@@ -277,6 +351,25 @@ escalate() {
     log "escalate: no PR yet; skipped PR comment"
   fi
   exit 2
+}
+
+# -------------------------------------------------- contract checks (§6) ----
+
+# jq expressions used as CC_CONTRACT_JQ when calling cc(); contracts are law —
+# these change together with SPEC §6 and the prompt files.
+
+contract_jq_verdict() { # §6.1
+  printf '%s' '(.incident_key | type == "string")
+    and (.root_cause | type == "string")
+    and (.confidence | type == "number") and .confidence >= 0 and .confidence <= 1
+    and (.auto_fixable | type == "boolean")
+    and (.files | type == "array")
+    and (.risk_flags | type == "array")
+    and (.fix_plan | type == "string")'
+}
+
+contract_jq_resolve() { # resolve_finding output (SPEC §4)
+  printf '%s' '(.changed | type == "boolean") and (.notes | type == "string")'
 }
 
 # ---------------------------------------------------------------- tracker ---
