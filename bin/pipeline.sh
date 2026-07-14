@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# fixsmith entry point (SPEC §5). Implements: status, phase-a, phase-b, and
-# run (A → B, then a notice until Phase 5 lands); report is a loud stub.
+# fixsmith entry point (SPEC §5): run | phase-a | phase-b | report | status.
 set -euo pipefail
 
 BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -453,6 +452,119 @@ cmd_phase_b() { # <key> — SPEC §5 Phase B: resumable, bounded wait/triage/fix
   escalate "max rounds ($MAX_ROUNDS) reached on PR #$pr_number"
 }
 
+html_escape() { # stdin → stdout with & < > " escaped for HTML contexts
+  sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
+}
+
+# render_report <narrative-json> — substitute templates/report.html from
+# run.json + the §6.4 narrative and print the page. Only the explicit
+# placeholder list is resolved; all prose is HTML-escaped.
+render_report() {
+  local narrative="$1"
+  local key incident_title incident_url root_cause pr_url pr_number
+  local ticket_id ticket_url cost calls problem fix_summary review_summary rows
+  key="$(rr_get '.incident.key')"
+  incident_url="$(rr_get '.incident.url' | html_escape)"
+  incident_title="$(jq -r '.title // ""' "$STATE_DIR/incident.json" | html_escape)"
+  root_cause="$(rr_get '.verdict.root_cause // ""' | html_escape)"
+  pr_url="$(rr_get '.pr.url' | html_escape)"
+  pr_number="$(rr_get '.pr.number')"
+  ticket_id="$(rr_get '.ticket.id' | html_escape)"
+  ticket_url="$(rr_get '.ticket.url' | html_escape)"
+  cost="$(rr_get '.budget.usd_spent')"
+  calls="$(rr_get '.budget.calls')"
+  problem="$(printf '%s' "$narrative" | jq -r '.problem' | html_escape)"
+  fix_summary="$(printf '%s' "$narrative" | jq -r '.fix_summary' | html_escape)"
+  review_summary="$(printf '%s' "$narrative" | jq -r '.review_summary' | html_escape)"
+  rows="$(rr_get '.rounds[] | "    <tr><td>\(.n)</td><td>\(.fixed)</td><td>\(.acked)</td><td><code>\(.commit[0:10])</code></td></tr>"')"
+  [ -n "$rows" ] || rows='    <tr><td colspan="4">No review rounds — the first review was clean.</td></tr>'
+  # shellcheck disable=SC2016 # the single-quoted list is envsubst's explicit placeholder allowlist
+  env \
+    INCIDENT_KEY="$key" \
+    INCIDENT_TITLE="$incident_title" \
+    INCIDENT_URL="$incident_url" \
+    PROBLEM="$problem" \
+    ROOT_CAUSE="$root_cause" \
+    FIX_SUMMARY="$fix_summary" \
+    REVIEW_SUMMARY="$review_summary" \
+    ROUNDS_TABLE_ROWS="$rows" \
+    PR_URL="$pr_url" \
+    PR_NUMBER="$pr_number" \
+    TICKET_ID="$ticket_id" \
+    TICKET_URL="$ticket_url" \
+    COST_USD="$cost" \
+    CALLS="$calls" \
+    envsubst '${INCIDENT_KEY} ${INCIDENT_TITLE} ${INCIDENT_URL} ${PROBLEM} ${ROOT_CAUSE} ${FIX_SUMMARY} ${REVIEW_SUMMARY} ${ROUNDS_TABLE_ROWS} ${PR_URL} ${PR_NUMBER} ${TICKET_ID} ${TICKET_URL} ${COST_USD} ${CALLS}' \
+    <"$(fixsmith_root)/templates/report.html"
+}
+
+cmd_report() { # <key> — SPEC §5 Report: render from run.json, deliver, → done
+  local key="$1"
+  require_env MODEL CALL_TIMEOUT BUDGET_USD_PER_CALL BUDGET_USD_PER_RUN
+  tracker_load
+
+  local run_file status
+  run_file="$(rr_path "$key")"
+  [ -f "$run_file" ] || die "report: no run record for $key — nothing to report on"
+  rr_init "$key"
+  STATE_DIR="$(_abspath "$(dirname "$run_file")")"
+  status="$(rr_get '.status')"
+  case "$status" in
+    reporting) ;;
+    done)
+      log "report: already done for $key — nothing to do"
+      exit 0
+      ;;
+    *)
+      die "report: run status is '$status' (expected 'reporting') — finish phase-b first"
+      ;;
+  esac
+
+  # write_report reads run.json/incident.json by absolute path; prefer the
+  # worktree as cwd when it still exists (SPEC §3), else the state dir.
+  local wt
+  wt="$(wt_path "$key")"
+  if [ -d "$wt" ]; then WT="$wt"; else WT="$STATE_DIR"; fi
+
+  local narrative
+  narrative="$(CC_CONTRACT_JQ="$(contract_jq_report)" cc 'Read,Write' 8 \
+    "$(fixsmith_root)/prompts/write_report.md" \
+    RUN_JSON="$run_file" INCIDENT_JSON="$STATE_DIR/incident.json")"
+
+  render_report "$narrative" >"$STATE_DIR/report.html.tmp"
+  mv "$STATE_DIR/report.html.tmp" "$STATE_DIR/report.html"
+  rr_set '.report' "$(jq -n --arg p "$STATE_DIR/report.html" '{path: $p, delivered: false}')"
+  log "report: rendered $STATE_DIR/report.html"
+
+  # deliver: ticket attachment + one-paragraph PR comment (SPEC §5 Report)
+  local ticket_id pr_number pr_url summary delivered=0
+  ticket_id="$(rr_get '.ticket.id')"
+  pr_number="$(rr_get '.pr.number')"
+  pr_url="$(rr_get '.pr.url')"
+  summary="fixsmith report — $(printf '%s' "$narrative" | jq -r '.fix_summary') (full report attached to the ticket)"
+  if [ -n "$ticket_id" ]; then
+    if tracker::attach_file "$ticket_id" "$STATE_DIR/report.html"; then
+      delivered=1
+    else
+      log "WARN: report attachment to ticket $ticket_id failed"
+    fi
+  else
+    log "report: no ticket bound — skipping attachment"
+  fi
+  if [ "$pr_number" != "0" ] && [ "$pr_number" != "null" ]; then
+    if gh_pr_comment "${pr_url:-$pr_number}" "$summary"; then
+      delivered=1
+    else
+      log "WARN: report PR comment failed"
+    fi
+  else
+    log "report: no PR recorded — skipping PR comment"
+  fi
+  [ "$delivered" = "1" ] && rr_set '.report.delivered' 'true'
+  rr_set '.status' 'done'
+  log "report: complete for $key → done"
+}
+
 cmd_status() { # <key> — print a run.json summary (SPEC §5)
   local key="$1" run_file state_dir
   run_file="$(rr_path "$key")"
@@ -531,13 +643,15 @@ main() {
       cmd_phase_a "$src" "$ref" "$key"
       if [ "$(rr_get '.pr.number')" != "0" ]; then
         cmd_phase_b "$key"
+        if [ "$(rr_get '.status')" = "reporting" ]; then
+          cmd_report "$key"
+        fi
       else
-        log "run: no PR recorded (DRY_RUN phase A) — skipping phase-b"
+        log "run: no PR recorded (DRY_RUN phase A) — skipping phase-b and report"
       fi
-      log "run: report is not implemented yet (Phase 5) — stopping"
       ;;
     report)
-      die "pipeline.sh $cmd: not implemented yet (lands in Phase 5; key would be $key)"
+      cmd_report "$key"
       ;;
     *)
       usage
