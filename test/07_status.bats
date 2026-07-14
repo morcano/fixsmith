@@ -43,12 +43,12 @@ teardown() { fixsmith_test_teardown; }
   [[ "$output" == *"no state found for sentry-nope-1"* ]]
 }
 
-@test "pipeline: usage and not-yet-implemented subcommands" {
+@test "pipeline: usage errors and stateless subcommands fail loudly" {
   run "$PIPELINE"
   [ "$status" -eq 64 ]
   run "$PIPELINE" frobnicate SHOP-4F2
   [ "$status" -eq 64 ]
   run "$PIPELINE" report SHOP-4F2
-  [ "$status" -ne 0 ]
-  [[ "$output" == *"not implemented yet"* ]]
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no run record for sentry-shop-4f2"* ]]
 }

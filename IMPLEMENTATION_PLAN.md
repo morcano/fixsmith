@@ -98,13 +98,13 @@ simulated oscillation ends `escalated` with a PR comment logged.
 
 ## Phase 5 — Report
 
-- [ ] `templates/report.html`: clean standalone page, `${PLACEHOLDER}` substitution
+- [x] `templates/report.html`: clean standalone page, `${PLACEHOLDER}` substitution
       (problem, Sentry/ticket/PR links, root cause, fix summary, per-round findings
       table, cost). No external assets
-- [ ] `prompts/write_report.md` fills narrative fields from run.json; bash renders and
+- [x] `prompts/write_report.md` fills narrative fields from run.json; bash renders and
       writes `state/<ID>/report.html`
-- [ ] Delivery: `tracker::attach_file` + PR comment with a one-paragraph summary
-- [ ] Golden-file bats test for rendering
+- [x] Delivery: `tracker::attach_file` + PR comment with a one-paragraph summary
+- [x] Golden-file bats test for rendering
 
 **Accept:** `DRY_RUN=1 ./bin/pipeline.sh report TEST-1` produces the golden HTML.
 
