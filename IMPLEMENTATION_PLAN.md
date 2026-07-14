@@ -46,7 +46,7 @@ Do not start the next phase in the same session.
       `tracker::comment`, `tracker::attach_file`, `tracker::find_by_tag <KEY>`
 - [x] `adapters/tracker/none.sh` (log-only) and `adapters/tracker/clickup.sh` (curl,
       token header); `github_issues.sh` may stay a stub
-- [ ] bats with curl fixtures: both sources happy path, 404, Sentry-link enrichment,
+- [x] bats with curl fixtures: both sources happy path, 404, Sentry-link enrichment,
       ref auto-detection table, adapter dispatch by `$TRACKER`
 
 **Accept:** `DRY_RUN=1 ./bin/pipeline.sh status <ref>` works for a sentry ref and a

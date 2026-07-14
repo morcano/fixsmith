@@ -1,0 +1,12 @@
+{
+  "source": "sentry",
+  "external_id": "SHOP-4F2",
+  "key": "sentry-shop-4f2",
+  "url": "https://acme.sentry.io/issues/1234501/",
+  "title": "TypeError: Cannot read properties of undefined (reading 'total')",
+  "description": "Cannot read properties of undefined (reading 'total')\nCulprit: app/checkout/summary.js in renderTotal",
+  "stack_traces": [
+    "TypeError: Cannot read properties of undefined (reading 'total')\n  at handleRequest (app/router.js:88)\n  at renderTotal (app/checkout/summary.js:42)"
+  ],
+  "links": { "sentry": ["https://acme.sentry.io/issues/1234501/"], "other": [] }
+}

@@ -1,0 +1,10 @@
+{
+  "source": "clickup",
+  "external_id": "86d3p8vyr",
+  "key": "clickup-86d3p8vyr",
+  "url": "https://app.clickup.com/t/86d3p8vyr",
+  "title": "Checkout crashes on empty cart",
+  "description": "Steps: open the cart with zero items, click checkout. Page crashes.\n\n--- ticket comments ---\nqa.anna: Repro confirmed on mobile Safari as well.",
+  "stack_traces": [],
+  "links": { "sentry": [], "other": [] }
+}
