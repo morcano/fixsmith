@@ -198,10 +198,10 @@ EOF
   [[ "$(rr_get '.escalation.reason')" == *"VERIFY_CMD failed after corrective pass"* ]]
 }
 
-@test "run subcommand executes phase A then stops with a notice" {
+@test "run subcommand executes phase A then skips phase B without a PR" {
   run "$PIPELINE" run SHOP-4F2
   [ "$status" -eq 0 ]
-  [[ "$output" == *"stopping after phase A"* ]]
+  [[ "$output" == *"skipping phase-b"* ]]
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ "$(rr_get '.status')" = "awaiting_review" ]
 }

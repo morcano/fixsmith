@@ -1,0 +1,20 @@
+[
+  {
+    "id": 901,
+    "path": "app.txt",
+    "line": 5,
+    "original_line": 5,
+    "in_reply_to_id": null,
+    "user": { "login": "coderabbitai[bot]" },
+    "body": "_🧹 Nitpick_\n\n**Naming could be clearer.**"
+  },
+  {
+    "id": 950,
+    "path": "app.txt",
+    "line": 5,
+    "original_line": 5,
+    "in_reply_to_id": 901,
+    "user": { "login": "fixsmith-bot" },
+    "body": "Acknowledged — stylistic, keeping as is.\n\n<!-- fixsmith:ack:fp-nit-1 -->"
+  }
+]

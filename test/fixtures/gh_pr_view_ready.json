@@ -1,0 +1,17 @@
+{
+  "reviews": [
+    {
+      "author": { "login": "coderabbitai" },
+      "state": "COMMENTED",
+      "submittedAt": "2999-01-01T00:00:10Z",
+      "body": "Actionable comments posted: 1"
+    }
+  ],
+  "comments": [
+    {
+      "author": { "login": "coderabbitai" },
+      "createdAt": "2999-01-01T00:00:12Z",
+      "body": "## Walkthrough\nActionable comments posted: 1\n<details><summary>Nitpick comments (1)</summary>app.txt naming could be clearer.</details>"
+    }
+  ]
+}

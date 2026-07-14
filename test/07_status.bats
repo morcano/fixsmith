@@ -48,7 +48,7 @@ teardown() { fixsmith_test_teardown; }
   [ "$status" -eq 64 ]
   run "$PIPELINE" frobnicate SHOP-4F2
   [ "$status" -eq 64 ]
-  run "$PIPELINE" phase-b SHOP-4F2
+  run "$PIPELINE" report SHOP-4F2
   [ "$status" -ne 0 ]
   [[ "$output" == *"not implemented yet"* ]]
 }

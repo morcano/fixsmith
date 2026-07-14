@@ -1,0 +1,10 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 3100,
+  "num_turns": 4,
+  "result": "{\"fix_now\": [{\"fingerprint\": \"fp-a\", \"path\": \"app.txt\", \"line\": 5, \"severity\": \"major\", \"fix_prompt\": \"In app.txt around line 5, add a null guard before reading total.\"}], \"ack\": [], \"escalate\": []}",
+  "total_cost_usd": 0.05,
+  "session_id": "fake-session"
+}

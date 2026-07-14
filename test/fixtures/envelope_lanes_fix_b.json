@@ -1,0 +1,10 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 3050,
+  "num_turns": 4,
+  "result": "{\"fix_now\": [{\"fingerprint\": \"fp-b\", \"path\": \"app.txt\", \"line\": 12, \"severity\": \"minor\", \"fix_prompt\": \"In app.txt around line 12, use the guarded accessor introduced in the previous round.\"}], \"ack\": [], \"escalate\": []}",
+  "total_cost_usd": 0.05,
+  "session_id": "fake-session"
+}

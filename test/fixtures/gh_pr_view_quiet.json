@@ -1,0 +1,10 @@
+{
+  "reviews": [],
+  "comments": [
+    {
+      "author": { "login": "human-reviewer" },
+      "createdAt": "2999-01-01T00:00:01Z",
+      "body": "waiting for the bot"
+    }
+  ]
+}

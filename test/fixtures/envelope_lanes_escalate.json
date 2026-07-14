@@ -1,0 +1,10 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 2700,
+  "num_turns": 3,
+  "result": "{\"fix_now\": [], \"ack\": [], \"escalate\": [{\"fingerprint\": \"fp-sec-1\", \"reason\": \"security\"}]}",
+  "total_cost_usd": 0.03,
+  "session_id": "fake-session"
+}

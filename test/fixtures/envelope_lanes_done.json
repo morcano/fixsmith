@@ -1,0 +1,10 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 2500,
+  "num_turns": 3,
+  "result": "{\"fix_now\": [], \"ack\": [{\"fingerprint\": \"fp-nit-1\", \"comment_id\": 901, \"reply\": \"Acknowledged — the suggestion is stylistic; keeping the current form for consistency with the surrounding code.\"}], \"escalate\": []}",
+  "total_cost_usd": 0.03,
+  "session_id": "fake-session"
+}

@@ -1,0 +1,40 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "reviewThreads": {
+          "nodes": [
+            {
+              "isResolved": false,
+              "comments": {
+                "nodes": [
+                  {
+                    "databaseId": 901,
+                    "path": "app.txt",
+                    "line": 5,
+                    "body": "_⚠️ Potential issue_\n\n**Guard against a missing total.**",
+                    "author": { "login": "coderabbitai" }
+                  }
+                ]
+              }
+            },
+            {
+              "isResolved": true,
+              "comments": {
+                "nodes": [
+                  {
+                    "databaseId": 800,
+                    "path": "old.txt",
+                    "line": 1,
+                    "body": "resolved in an earlier round",
+                    "author": { "login": "coderabbitai" }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

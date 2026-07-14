@@ -80,18 +80,18 @@ binding); manual real-mode checklist documented in README (test repo, throwaway 
 
 ## Phase 4 — Phase B loop
 
-- [ ] `wait_for_coderabbit` per SPEC §5: poll interval/timeout, newer-than-last-push
+- [x] `wait_for_coderabbit` per SPEC §5: poll interval/timeout, newer-than-last-push
       filter, "Review skipped / Bot user detected" → post `@coderabbitai review` once
-- [ ] Findings collection: REST inline comments (coderabbitai[bot] filter) + GraphQL
+- [x] Findings collection: REST inline comments (coderabbitai[bot] filter) + GraphQL
       `reviewThreads` (`isResolved == false`) + summary comment; merged input for triage
-- [ ] `prompts/triage_review.md` → lanes contract §6.2 (security/risk → escalate lane,
+- [x] `prompts/triage_review.md` → lanes contract §6.2 (security/risk → escalate lane,
       nitpick/low-value → ack lane)
-- [ ] Loop with all guards per SPEC §5 pseudocode: MAX_ROUNDS, oscillation digest,
+- [x] Loop with all guards per SPEC §5 pseudocode: MAX_ROUNDS, oscillation digest,
       no-op diff, empty fix_now exit, tests/lint after fixes, budget backstop
-- [ ] Ack replies via `gh api` (idempotent per fingerprint — skip if already replied);
+- [x] Ack replies via `gh api` (idempotent per fingerprint — skip if already replied);
       `@coderabbitai resolve` only on clean exit
-- [ ] Round records appended to run.json; status transitions per SPEC §6.3
-- [ ] bats: one fixture set per guard; multi-round DRY_RUN simulation
+- [x] Round records appended to run.json; status transitions per SPEC §6.3
+- [x] bats: one fixture set per guard; multi-round DRY_RUN simulation
 
 **Accept:** every guard has a red/green test; simulated 2-round run ends `reporting`;
 simulated oscillation ends `escalated` with a PR comment logged.

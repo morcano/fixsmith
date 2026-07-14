@@ -1,0 +1,12 @@
+[
+  {
+    "id": 700,
+    "user": { "login": "coderabbitai[bot]" },
+    "body": "## Walkthrough\n\nActionable comments posted: 1\n\n<details><summary>🧹 Nitpick comments (1)</summary>app.txt: naming could be clearer.</details>"
+  },
+  {
+    "id": 701,
+    "user": { "login": "human-reviewer" },
+    "body": "thanks bot"
+  }
+]
