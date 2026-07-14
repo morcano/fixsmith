@@ -387,3 +387,18 @@ Append entries here instead of silently deviating from the spec. Format:
   ticket fails (stale link, missing SENTRY_* config) — chose best-effort:
   WARN and continue without traces rather than failing the fetch; the
   investigate gate then handles the reduced confidence as designed.
+- [2026-07-14] Phase A step 5 says "cleanup worktree" on a gate fail, while
+  CLAUDE.md forbids deleting branches — read the latter as protecting shared/
+  remote branches. Without removing the run's own just-created branch, the
+  step-1 branch check would permanently block the escalated-retry path that
+  step 1 explicitly allows. Chosen middle ground: `wt_cleanup` deletes the
+  branch only while its tip still equals `origin/$BASE_BRANCH` (zero unique
+  commits); any branch with commits is never deleted.
+- [2026-07-14] §5 defines the no-op-fix guard only in the Phase B loop — also
+  applied it to Phase A step 7 (empty worktree diff after the resolve step →
+  `escalate("no-op fix in phase A")`), since committing nothing would fail
+  anyway; a loud escalation beats a confusing git error.
+- [2026-07-14] §5 step 9's PR "summary" source is unspecified — chose the
+  first line of the resolve step's `notes` (what was actually done), falling
+  back to the incident title, truncated to 72 chars; used for both the
+  conventional-commit subject and the PR title.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# fixsmith entry point (SPEC §5). Phase 2 implements ref parsing and the
-# `status` subcommand; run/phase-a/phase-b/report land in Phases 3-5.
+# fixsmith entry point (SPEC §5). Implements: status, phase-a, run (phase A
+# then a notice until Phases 4-5 land); phase-b/report are loud stubs.
 set -euo pipefail
 
 BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,13 +17,12 @@ EOF
   exit 64
 }
 
-# env_load — load .env from the repo root. The explicit environment wins: a
-# variable that is already set (even to empty) is never overwritten, so
-# `DRY_RUN=1 ./bin/pipeline.sh …` beats a DRY_RUN=0 line in .env.
-env_load() {
-  local env_file line name
-  env_file="$(fixsmith_root)/.env"
-  [ -f "$env_file" ] || return 0
+# env_load_file <file> — export NAME=value lines. The explicit environment
+# wins: a variable that is already set (even to empty) is never overwritten,
+# so `DRY_RUN=1 ./bin/pipeline.sh …` beats a DRY_RUN=0 line in .env.
+env_load_file() {
+  local file="$1" line name
+  [ -f "$file" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
       *=*) ;;
@@ -34,7 +33,213 @@ env_load() {
     [ -z "${!name+x}" ] || continue
     # Same trust level as `source .env`, but per-line so set vars survive.
     eval "export $line"
-  done <"$env_file"
+  done <"$file"
+}
+
+env_load() { env_load_file "$(fixsmith_root)/.env"; }
+
+profile_load() { # $PROFILE → TEST_CMD / LINT_CMD (SPEC §9)
+  [ -n "${PROFILE:-}" ] || return 0
+  local p="$PROFILE"
+  case "$p" in
+    /*) ;;
+    *) p="$(fixsmith_root)/$p" ;;
+  esac
+  [ -f "$p" ] || die "profile not found: $p"
+  env_load_file "$p"
+}
+
+# run_cmd_in_wt <label> <cmd> — run a profile command in the worktree, logging
+# to state/<KEY>/logs/<label>.log. Empty command → skip (exit 0).
+run_cmd_in_wt() {
+  local label="$1" cmd="$2"
+  if [ -z "$cmd" ]; then
+    log "checks: $label skipped (no command configured)"
+    return 0
+  fi
+  log "checks: running $label"
+  (cd "$WT" && bash -c "$cmd") >"$STATE_DIR/logs/$label.log" 2>&1
+}
+
+gate_fail_reason() { # <verdict-json> → human-readable reason for the gate fail
+  printf '%s' "$1" | jq -r --argjson thr "$CONF_THRESHOLD" '[
+    (if .auto_fixable then empty else "not auto-fixable" end),
+    (if .confidence >= $thr then empty else "confidence \(.confidence) < threshold \($thr)" end),
+    (if (.risk_flags | length) == 0 then empty else "risk flags: \(.risk_flags | join(", "))" end)
+  ] | join("; ")'
+}
+
+# ensure_ticket <key> <incident-file> <verdict-json> — SPEC §5 step 6.
+# Binds when the incident already lives in the configured tracker; otherwise
+# reuses a ticket tagged <key> or creates one. Idempotent per §2.4.
+ensure_ticket() {
+  local key="$1" incident_file="$2" verdict="$3"
+  local existing src tid turl body title incident_url resp
+  existing="$(rr_get '.ticket.id')"
+  if [ -n "$existing" ]; then
+    log "ensure_ticket: already bound to $existing"
+    return 0
+  fi
+  body="$(printf '%s' "$verdict" | jq -r '
+    "Autopilot verdict\n\nRoot cause: \(.root_cause)\nConfidence: \(.confidence)\nAuto-fixable: \(.auto_fixable)\nRisk flags: \(.risk_flags | if length == 0 then "none" else join(", ") end)\n\nFix plan:\n\(.fix_plan)"')"
+  src="$(jq -r '.source' "$incident_file")"
+  if [ "$src" = "${TRACKER:-none}" ]; then
+    # The incident arrived as a ticket in the configured tracker — bind to it
+    # and post the verdict + fix plan as a comment.
+    tid="$(jq -r '.external_id' "$incident_file")"
+    turl="$(jq -r '.url' "$incident_file")"
+    log "ensure_ticket: binding to existing $TRACKER ticket $tid"
+    tracker::comment "$tid" "$body" || log "WARN: could not post verdict to ticket $tid"
+  elif tid="$(tracker::find_by_tag "$key")"; then
+    turl=""
+    log "ensure_ticket: reusing ticket $tid tagged $key"
+    tracker::comment "$tid" "$body" || log "WARN: could not post verdict to ticket $tid"
+  else
+    title="[autopilot] $(jq -r '.title' "$incident_file")"
+    incident_url="$(jq -r '.url' "$incident_file")"
+    resp="$(tracker::create_ticket "$title" "Incident: $incident_url"$'\n\n'"$body" "$key")"
+    tid="$(printf '%s' "$resp" | jq -r '.id')"
+    turl="$(printf '%s' "$resp" | jq -r '.url')"
+    log "ensure_ticket: created ticket $tid"
+  fi
+  rr_set '.ticket' "$(jq -n --arg id "$tid" --arg url "$turl" '{id: $id, url: $url}')"
+}
+
+cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
+  local src="$1" ref="$2" key="$3"
+  require_env PROJECT_PATH GITHUB_ORG GITHUB_REPO BASE_BRANCH BRANCH_PREFIX \
+    CONF_THRESHOLD MODEL CALL_TIMEOUT BUDGET_USD_PER_CALL BUDGET_USD_PER_RUN
+  profile_load
+  tracker_load
+
+  local branch="${BRANCH_PREFIX}${key}" run_file tid
+  run_file="$(rr_path "$key")"
+  STATE_DIR="$(_abspath "$(dirname "$run_file")")"
+
+  # -- 1. idempotency gate (SPEC §5 Phase A step 1) --------------------------
+  if [ -f "$run_file" ]; then
+    rr_init "$key"
+    local prev_status
+    prev_status="$(rr_get '.status')"
+    if [ "$prev_status" != "escalated" ]; then
+      log "phase-a: run.json for $key has status '$prev_status' — nothing to do"
+      exit 0
+    fi
+    log "phase-a: previous run escalated — retrying $key"
+  fi
+  if git -C "$PROJECT_PATH" show-ref --verify --quiet "refs/heads/$branch"; then
+    log "phase-a: branch $branch already exists in $PROJECT_PATH — nothing to do"
+    exit 0
+  fi
+  if [ "$(gh_pr_list_open "$branch")" != "0" ]; then
+    log "phase-a: an open PR for $branch already exists — nothing to do"
+    exit 0
+  fi
+  if tid="$(tracker::find_by_tag "$key")"; then
+    log "phase-a: ticket $tid tagged $key already exists — nothing to do"
+    exit 0
+  fi
+
+  # -- 2. fetch incident ------------------------------------------------------
+  mkdir -p "$STATE_DIR/logs"
+  "$(fixsmith_root)/adapters/source/$src.sh" "$ref" >"$STATE_DIR/incident.json.tmp"
+  mv "$STATE_DIR/incident.json.tmp" "$STATE_DIR/incident.json"
+  jq -e --arg key "$key" '.key == $key' "$STATE_DIR/incident.json" >/dev/null ||
+    die "phase-a: adapter produced key $(jq -r '.key' "$STATE_DIR/incident.json"), expected $key"
+  rr_init "$key" "$STATE_DIR/incident.json"
+  rr_set '.status' 'phase_a'
+  rr_set '.escalation' 'null'
+
+  # -- 3. worktree ------------------------------------------------------------
+  WT="$(wt_create "$key" "$branch")"
+  log "phase-a: worktree at $WT on branch $branch"
+
+  # -- 4. investigate (judgment, read-only; SPEC §8) ---------------------------
+  local verdict
+  verdict="$(CC_CONTRACT_JQ="$(contract_jq_verdict)" cc 'Read,Grep,Glob' 12 \
+    "$(fixsmith_root)/prompts/investigate.md" \
+    INCIDENT_JSON="$STATE_DIR/incident.json" INCIDENT_KEY="$key")"
+  rr_set '.verdict' "$verdict"
+
+  # -- 5. deterministic gate ----------------------------------------------------
+  if ! printf '%s' "$verdict" | jq -e --argjson thr "$CONF_THRESHOLD" \
+    '.auto_fixable and (.confidence >= $thr) and (.risk_flags | length == 0)' >/dev/null; then
+    local reason
+    reason="$(gate_fail_reason "$verdict")"
+    log "phase-a: gate failed for $key: $reason"
+    ensure_ticket "$key" "$STATE_DIR/incident.json" "$verdict"
+    wt_cleanup "$key" "$branch"
+    escalate "phase A gate failed: $reason"
+  fi
+  log "phase-a: gate passed for $key"
+
+  # -- 6. ensure ticket ---------------------------------------------------------
+  ensure_ticket "$key" "$STATE_DIR/incident.json" "$verdict"
+
+  # -- 7. fix (judgment) + checks + optional VERIFY_CMD ---------------------------
+  local task fix_out
+  task="$(printf '%s' "$verdict" | jq -c '{kind: "verdict", verdict: .}')"
+  fix_out="$(CC_CONTRACT_JQ="$(contract_jq_resolve)" cc 'Read,Grep,Glob,Edit,Write' 20 \
+    "$(fixsmith_root)/prompts/resolve_finding.md" TASK_JSON="$task")"
+  if [ -z "$(git -C "$WT" status --porcelain)" ]; then
+    escalate "no-op fix in phase A: $(printf '%s' "$fix_out" | jq -r '.notes' | head -c 200)"
+  fi
+  run_cmd_in_wt lint "${LINT_CMD:-}" || escalate "lint failed in phase A (see $STATE_DIR/logs/lint.log)"
+  run_cmd_in_wt test "${TEST_CMD:-}" || escalate "tests failed in phase A (see $STATE_DIR/logs/test.log)"
+  if [ -n "${VERIFY_CMD:-}" ]; then
+    if ! run_cmd_in_wt verify "$VERIFY_CMD"; then
+      log "phase-a: VERIFY_CMD failed — one corrective pass (SPEC §5 step 7)"
+      task="$(jq -cn --argjson verdict "$verdict" \
+        --rawfile vout "$STATE_DIR/logs/verify.log" \
+        '{kind: "corrective", verdict: $verdict, verify_output: $vout}')"
+      fix_out="$(CC_CONTRACT_JQ="$(contract_jq_resolve)" cc 'Read,Grep,Glob,Edit,Write' 20 \
+        "$(fixsmith_root)/prompts/resolve_finding.md" TASK_JSON="$task")"
+      run_cmd_in_wt lint "${LINT_CMD:-}" || escalate "lint failed after corrective pass (see $STATE_DIR/logs/lint.log)"
+      run_cmd_in_wt test "${TEST_CMD:-}" || escalate "tests failed after corrective pass (see $STATE_DIR/logs/test.log)"
+      run_cmd_in_wt verify "$VERIFY_CMD" || escalate "VERIFY_CMD failed after corrective pass (see $STATE_DIR/logs/verify.log)"
+    fi
+  fi
+
+  # -- 8. commit & push (bash owns side effects; SPEC §2) -------------------------
+  local summary
+  summary="$(printf '%s' "$fix_out" | jq -r '.notes' | head -n 1 | cut -c1-72)"
+  [ -n "$summary" ] || summary="$(jq -r '.title' "$STATE_DIR/incident.json" | cut -c1-72)"
+  (cd "$WT" && git add -A && git commit -q -m "fix: $summary [$key]") ||
+    die "phase-a: git commit failed in $WT"
+  side_effect git -C "$WT" push -u origin "$branch"
+
+  # -- 9. draft PR -----------------------------------------------------------------
+  local ticket_id ticket_url title body pr_url pr_number
+  ticket_id="$(rr_get '.ticket.id')"
+  ticket_url="$(rr_get '.ticket.url')"
+  title="${PR_TITLE_PREFIX:-}${summary}"
+  body="$(
+    cat <<EOF
+## What broke
+
+$(printf '%s' "$verdict" | jq -r '.root_cause')
+
+## What was done
+
+$(printf '%s' "$fix_out" | jq -r '.notes')
+
+## Links
+
+- Incident: $(jq -r '.url' "$STATE_DIR/incident.json")
+- Ticket: ${ticket_id}${ticket_url:+ (${ticket_url})}
+
+_Draft PR opened by fixsmith for ${key}; merging stays a human decision._
+EOF
+  )"
+  pr_url="$(gh_pr_create "$BASE_BRANCH" "$branch" "$title" "$body")"
+  pr_number="${pr_url##*/}"
+  [[ "$pr_number" =~ ^[0-9]+$ ]] || pr_number=0
+  rr_set '.pr' "$(jq -n --argjson n "$pr_number" --arg u "$pr_url" '{number: $n, url: $u}')"
+
+  # -- 10. request review; status → awaiting_review ----------------------------------
+  gh_pr_comment "${pr_url:-$pr_number}" "@coderabbitai review"
+  rr_set '.status' 'awaiting_review'
+  log "phase-a: complete for $key → awaiting_review (pr: ${pr_url:-dry-run})"
 }
 
 cmd_status() { # <key> — print a run.json summary (SPEC §5)
@@ -105,8 +310,15 @@ main() {
     status)
       cmd_status "$key"
       ;;
-    run | phase-a | phase-b | report)
-      die "pipeline.sh $cmd: not implemented yet (lands in Phases 3-5; key would be $key)"
+    phase-a)
+      cmd_phase_a "$src" "$ref" "$key"
+      ;;
+    run)
+      cmd_phase_a "$src" "$ref" "$key"
+      log "run: phase-b and report are not implemented yet (Phases 4-5) — stopping after phase A"
+      ;;
+    phase-b | report)
+      die "pipeline.sh $cmd: not implemented yet (lands in Phases 4-5; key would be $key)"
       ;;
     *)
       usage
