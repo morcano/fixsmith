@@ -85,6 +85,70 @@ digest() {
   LC_ALL=C sort | _sha256
 }
 
+# ------------------------------------------------------------ ref / source --
+
+# src_detect <ref> → sentry|clickup (SPEC §5: auto-detect by shape).
+# Sentry refs are short IDs only; Sentry URLs are rejected so that one issue
+# never yields two keys (short-id vs numeric-id) and breaks idempotency.
+# ClickUp custom task IDs (BUG-123) collide with the sentry shape — callers
+# must pass --source clickup for those (SPEC §12).
+src_detect() {
+  [ $# -eq 1 ] || die "usage: src_detect <ref>"
+  local ref="$1"
+  case "$ref" in
+    *app.clickup.com*)
+      printf 'clickup\n'
+      return 0
+      ;;
+    http://* | https://*)
+      die "src_detect: unsupported URL (for Sentry pass the short ID): $ref"
+      ;;
+  esac
+  if [[ "$ref" =~ ^[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9]+$ ]]; then
+    printf 'sentry\n'
+  elif [[ "$ref" =~ ^#?[A-Za-z0-9]+$ ]]; then
+    printf 'clickup\n'
+  else
+    die "src_detect: cannot auto-detect source for ref: $ref (use --source sentry|clickup)"
+  fi
+}
+
+# src_external_id <source> <ref> → canonical external id (§6.0): sentry short
+# IDs are uppercased; ClickUp URLs/#ids are reduced to the bare task id.
+src_external_id() {
+  [ $# -eq 2 ] || die "usage: src_external_id <source> <ref>"
+  local source="$1" ref="$2" id
+  case "$source" in
+    sentry)
+      printf '%s\n' "$ref" | tr '[:lower:]' '[:upper:]'
+      ;;
+    clickup)
+      id="$ref"
+      case "$id" in
+        http://* | https://*)
+          id="${id%%\?*}" # drop query string
+          id="${id%/}"    # drop trailing slash
+          id="${id##*/}"  # keep last path segment
+          ;;
+      esac
+      id="${id#\#}"
+      [ -n "$id" ] || die "src_external_id: cannot extract a ClickUp task id from: $ref"
+      printf '%s\n' "$id"
+      ;;
+    *)
+      die "src_external_id: unknown source: $source"
+      ;;
+  esac
+}
+
+# incident_key <source> <external_id> → global idempotency key (§6.0):
+# lowercase "<source>-<external_id>"; anything outside [a-z0-9-] becomes '-'
+# (the key names the state dir, branch suffix, ticket tag, and PR marker).
+incident_key() {
+  [ $# -eq 2 ] || die "usage: incident_key <source> <external_id>"
+  printf '%s-%s\n' "$1" "$2" | tr '[:upper:]' '[:lower:]' | tr -c '[:alnum:]\n-' '-'
+}
+
 # ------------------------------------------------- run-record (state IO) ----
 
 # All state IO goes through these helpers (CLAUDE.md); never edit run.json
@@ -213,6 +277,28 @@ escalate() {
     log "escalate: no PR yet; skipped PR comment"
   fi
   exit 2
+}
+
+# ---------------------------------------------------------------- tracker ---
+
+# tracker_load — source adapters/tracker/${TRACKER:-none}.sh and verify it
+# defines the full tracker::* interface:
+#   tracker::create_ticket <title> <body> <tag>  → {"id","url"} on stdout
+#   tracker::update_ticket <id> <status>
+#   tracker::comment <id> <body>
+#   tracker::attach_file <id> <file-path>
+#   tracker::find_by_tag <tag>                   → ticket id | exit 1 if none
+tracker_load() {
+  local name="${TRACKER:-none}" file fn
+  [ "$name" = "github" ] && name="github_issues" # §9 enum → §4 file name
+  file="$(fixsmith_root)/adapters/tracker/${name}.sh"
+  [ -f "$file" ] || die "tracker_load: unknown tracker '$name' ($file not found)"
+  # shellcheck source=/dev/null
+  source "$file"
+  for fn in create_ticket update_ticket comment attach_file find_by_tag; do
+    declare -F "tracker::$fn" >/dev/null ||
+      die "tracker_load: adapter '$name' is missing tracker::$fn"
+  done
 }
 
 # ------------------------------------------------------------ cc() (SPEC §7)
