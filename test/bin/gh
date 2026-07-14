@@ -1,13 +1,50 @@
 #!/usr/bin/env bash
 # Fake `gh` for bats tests. Env-driven:
 #   FAKE_GH_LOG     append "gh <argv>" per invocation (optional)
-#   FAKE_GH_STDOUT  file to print as the response (optional)
-#   FAKE_GH_EXIT    exit code (default 0)
+#   FAKE_GH_MAP     file of `<args-substring>|<response-file>|<exit-code>`
+#                   lines matched against the full argument string; the first
+#                   matching line wins. A `once:` prefix consumes the line
+#                   after one use (enables sequenced responses, e.g. polling).
+#                   A set map with no matching line is a loud failure (exit 4).
+#   FAKE_GH_STDOUT  fallback response body file (optional)
+#   FAKE_GH_EXIT    fallback exit code (default 0)
 set -euo pipefail
 
+args="$*"
 if [ -n "${FAKE_GH_LOG:-}" ]; then
-  printf 'gh %s\n' "$*" >>"$FAKE_GH_LOG"
+  printf 'gh %s\n' "$args" >>"$FAKE_GH_LOG"
 fi
+
+if [ -n "${FAKE_GH_MAP:-}" ] && [ -f "$FAKE_GH_MAP" ]; then
+  lineno=0
+  # shellcheck disable=SC2094 # once: rewrite is safe — we exit right after it
+  while IFS='|' read -r pattern file code; do
+    lineno=$((lineno + 1))
+    [ -n "$pattern" ] || continue
+    once=0
+    case "$pattern" in
+      once:*)
+        once=1
+        pattern="${pattern#once:}"
+        ;;
+    esac
+    case "$args" in
+      *"$pattern"*)
+        if [ "$once" = "1" ]; then
+          awk -v n="$lineno" 'NR != n' "$FAKE_GH_MAP" >"$FAKE_GH_MAP.tmp"
+          mv "$FAKE_GH_MAP.tmp" "$FAKE_GH_MAP"
+        fi
+        if [ -n "$file" ]; then
+          cat "$file"
+        fi
+        exit "${code:-0}"
+        ;;
+    esac
+  done <"$FAKE_GH_MAP"
+  echo "fake-gh: no FAKE_GH_MAP entry matches: gh $args" >&2
+  exit 4
+fi
+
 if [ -n "${FAKE_GH_STDOUT:-}" ]; then
   cat "$FAKE_GH_STDOUT"
 fi

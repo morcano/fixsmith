@@ -5,7 +5,9 @@
 #                           lines matched against the argument following -p;
 #                           first match wins. The optional script runs (bash)
 #                           in the invocation cwd first — it simulates the
-#                           model editing files in the worktree.
+#                           model editing files in the worktree. A `once:`
+#                           prefix consumes the line after one use (enables
+#                           sequenced responses across rounds).
 #   FAKE_CLAUDE_COUNT_FILE  file tracking the invocation count (optional)
 #   FAKE_CLAUDE_FAIL_TIMES  exit 1 for the first N invocations (optional)
 #   FAKE_CLAUDE_ARGS_LOG    append argv (one arg per line, --- between calls)
@@ -42,10 +44,24 @@ for arg in "$@"; do
 done
 
 if [ -n "${FAKE_CLAUDE_MAP:-}" ] && [ -f "$FAKE_CLAUDE_MAP" ] && [ -n "$prompt" ]; then
+  lineno=0
+  # shellcheck disable=SC2094 # once: rewrite is safe — we exit right after it
   while IFS='|' read -r pattern envelope script; do
+    lineno=$((lineno + 1))
     [ -n "$pattern" ] || continue
+    once=0
+    case "$pattern" in
+      once:*)
+        once=1
+        pattern="${pattern#once:}"
+        ;;
+    esac
     case "$prompt" in
       *"$pattern"*)
+        if [ "$once" = "1" ]; then
+          awk -v n="$lineno" 'NR != n' "$FAKE_CLAUDE_MAP" >"$FAKE_CLAUDE_MAP.tmp"
+          mv "$FAKE_CLAUDE_MAP.tmp" "$FAKE_CLAUDE_MAP"
+        fi
         if [ -n "$script" ]; then
           bash "$script"
         fi
