@@ -402,3 +402,15 @@ Append entries here instead of silently deviating from the spec. Format:
   first line of the resolve step's `notes` (what was actually done), falling
   back to the incident title, truncated to 72 chars; used for both the
   conventional-commit subject and the PR title.
+- [2026-07-14] §6.2 fingerprints could be read as model-produced — chose
+  bash-owned: the pipeline computes fingerprints while collecting findings
+  and the triage prompt copies them verbatim, so the oscillation digest never
+  depends on the model reproducing a hash.
+- [2026-07-14] §5 "ack replies idempotent per fingerprint" names no
+  mechanism — chose an HTML marker (`<!-- fixsmith:ack:<fingerprint> -->`)
+  appended to each reply; a reply is skipped when any existing PR comment
+  already contains its marker.
+- [2026-07-14] §5's escalate lane says "ack/fix others first is OK" — chose
+  the conservative reading: escalate immediately, without fixing or acking
+  the other lanes first, so no further commits land after a security/risk
+  finding is on the table.

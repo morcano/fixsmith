@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# fixsmith entry point (SPEC §5). Implements: status, phase-a, run (phase A
-# then a notice until Phases 4-5 land); phase-b/report are loud stubs.
+# fixsmith entry point (SPEC §5). Implements: status, phase-a, phase-b, and
+# run (A → B, then a notice until Phase 5 lands); report is a loud stub.
 set -euo pipefail
 
 BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -242,6 +242,217 @@ EOF
   log "phase-a: complete for $key → awaiting_review (pr: ${pr_url:-dry-run})"
 }
 
+# findings_add_fingerprints — stdin: [{id,path,line,body},…] → same items plus
+# a bash-computed §6.2 fingerprint. Fingerprints are owned by bash, never by
+# the model, so the oscillation digest stays deterministic (SPEC §12).
+findings_add_fingerprints() {
+  local arr out item path line body fp
+  arr="$(cat)"
+  out='[]'
+  while IFS= read -r item; do
+    [ -n "$item" ] || continue
+    path="$(printf '%s' "$item" | jq -r '.path // "summary"')"
+    line="$(printf '%s' "$item" | jq -r '.line // 0')"
+    body="$(printf '%s' "$item" | jq -r '.body // ""')"
+    fp="$(fingerprint "$path" "$line" "$body")"
+    out="$(printf '%s' "$out" | jq --argjson i "$item" --arg fp "$fp" '. + [$i + {fingerprint: $fp}]')"
+  done < <(printf '%s' "$arr" | jq -c '.[]?')
+  printf '%s' "$out"
+}
+
+# wait_for_coderabbit <pr> — SPEC §5: poll gh pr view every POLL_INTERVAL_SEC
+# up to REVIEW_TIMEOUT_MIN for coderabbitai activity newer than the last
+# pushed commit; a "Review skipped / Bot user detected" message triggers one
+# explicit @coderabbitai review request; timeout escalates.
+wait_for_coderabbit() {
+  local pr="$1" since posted_retrigger=0 deadline payload
+  local arrived_jq skip_jq
+  # shellcheck disable=SC2016 # $since is a jq --argjson variable, not shell
+  arrived_jq='[.reviews[]?, .comments[]?]
+    | map(select(((.author.login) // "") | startswith("coderabbitai")))
+    | map(select((.body // "") | test("Review skipped|Bot user detected") | not))
+    | map(select(((.submittedAt // .createdAt // "1970-01-01T00:00:00Z") | fromdateiso8601) > $since))
+    | length > 0'
+  # shellcheck disable=SC2016 # $since is a jq --argjson variable, not shell
+  skip_jq='[.comments[]?]
+    | map(select(((.author.login) // "") | startswith("coderabbitai")))
+    | map(select((.body // "") | test("Review skipped|Bot user detected")))
+    | map(select(((.createdAt // "1970-01-01T00:00:00Z") | fromdateiso8601) > $since))
+    | length > 0'
+  since="$(git -C "$WT" log -1 --format=%ct)"
+  deadline=$(($(date +%s) + REVIEW_TIMEOUT_MIN * 60))
+  log "phase-b: waiting for CodeRabbit on PR #$pr (timeout ${REVIEW_TIMEOUT_MIN}m)"
+  while :; do
+    payload="$(gh pr view "$pr" -R "$(gh_repo)" --json reviews,comments)"
+    if printf '%s' "$payload" | jq -e --argjson since "$since" "$arrived_jq" >/dev/null; then
+      log "phase-b: review activity detected on PR #$pr"
+      return 0
+    fi
+    if [ "$posted_retrigger" = "0" ] &&
+      printf '%s' "$payload" | jq -e --argjson since "$since" "$skip_jq" >/dev/null; then
+      log "phase-b: CodeRabbit skipped the bot-authored push — requesting review explicitly"
+      gh_pr_comment "$pr" "@coderabbitai review"
+      posted_retrigger=1
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      escalate "review timeout after ${REVIEW_TIMEOUT_MIN}m on PR #$pr"
+    fi
+    sleep "$POLL_INTERVAL_SEC"
+  done
+}
+
+# collect_findings <pr> — merge the three triage data sources (SPEC §5):
+# REST inline comments, GraphQL unresolved reviewThreads, summary comment.
+collect_findings() {
+  local pr="$1" inline threads summary query
+  inline="$(gh api "repos/$(gh_repo)/pulls/$pr/comments" --paginate |
+    jq -s 'add // [] | [.[]
+      | select((.user.login // "") | startswith("coderabbitai"))
+      | select(.in_reply_to_id == null)
+      | {id: .id, path: (.path // "summary"), line: (.line // .original_line // 0), body: (.body // "")}]' |
+    findings_add_fingerprints)"
+  # shellcheck disable=SC2016 # $owner/$repo/$pr are GraphQL variables, not shell
+  query='query($owner: String!, $repo: String!, $pr: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { reviewThreads(first: 100) { nodes { isResolved comments(first: 10) { nodes { databaseId path line body author { login } } } } } } } }'
+  threads="$(gh api graphql -f query="$query" \
+    -f owner="$GITHUB_ORG" -f repo="$GITHUB_REPO" -F pr="$pr" |
+    jq '[.data.repository.pullRequest.reviewThreads.nodes[]?
+      | select(.isResolved == false)
+      | (.comments.nodes[0] // {})
+      | {id: (.databaseId // 0), path: (.path // "thread"), line: (.line // 0), body: (.body // "")}]' |
+    findings_add_fingerprints)"
+  summary="$(gh api "repos/$(gh_repo)/issues/$pr/comments" --paginate |
+    jq -s 'add // [] | [.[]
+      | select((.user.login // "") | startswith("coderabbitai"))
+      | {id: .id, path: "summary", line: 0, body: (.body // "")}]
+      | if length > 0 then [last] else [] end' |
+    findings_add_fingerprints)"
+  jq -n --argjson inline "$inline" --argjson threads "$threads" --argjson summary "$summary" \
+    '{inline_comments: $inline, unresolved_threads: $threads, summary_comments: $summary}'
+}
+
+# ack_replies <pr> <lanes-json> — reply to each ack item via gh api,
+# idempotent per fingerprint through an HTML marker in the reply body
+# (SPEC §12); skipped when a reply with that marker already exists.
+ack_replies() {
+  local pr="$1" lanes="$2" existing item fp cid reply marker
+  existing="$(gh api "repos/$(gh_repo)/pulls/$pr/comments" --paginate | jq -s 'add // []')"
+  local -a acks
+  mapfile -t acks < <(printf '%s' "$lanes" | jq -c '.ack[]')
+  for item in "${acks[@]}"; do
+    [ -n "$item" ] || continue
+    fp="$(printf '%s' "$item" | jq -r '.fingerprint')"
+    cid="$(printf '%s' "$item" | jq -r '.comment_id // 0')"
+    reply="$(printf '%s' "$item" | jq -r '.reply')"
+    marker="<!-- fixsmith:ack:$fp -->"
+    if [ "$cid" = "0" ] || [ "$cid" = "null" ]; then
+      log "phase-b: ack for $fp has no inline comment — skipping reply"
+      continue
+    fi
+    if printf '%s' "$existing" | jq -e --arg m "$marker" 'any(.[]; (.body // "") | contains($m))' >/dev/null; then
+      log "phase-b: ack already posted for $fp — skipping"
+      continue
+    fi
+    side_effect gh api --method POST "repos/$(gh_repo)/pulls/$pr/comments/$cid/replies" \
+      -f body="$reply"$'\n\n'"$marker"
+  done
+}
+
+cmd_phase_b() { # <key> — SPEC §5 Phase B: resumable, bounded wait/triage/fix loop
+  local key="$1"
+  require_env PROJECT_PATH GITHUB_ORG GITHUB_REPO BASE_BRANCH BRANCH_PREFIX \
+    MODEL CALL_TIMEOUT BUDGET_USD_PER_CALL BUDGET_USD_PER_RUN \
+    MAX_ROUNDS POLL_INTERVAL_SEC REVIEW_TIMEOUT_MIN
+  profile_load
+  tracker_load
+
+  local run_file status pr_number branch
+  run_file="$(rr_path "$key")"
+  [ -f "$run_file" ] || die "phase-b: no run record for $key — run phase-a first"
+  rr_init "$key"
+  STATE_DIR="$(_abspath "$(dirname "$run_file")")"
+  mkdir -p "$STATE_DIR/logs"
+  status="$(rr_get '.status')"
+  case "$status" in
+    awaiting_review | resolving) ;;
+    *)
+      log "phase-b: status is '$status' — nothing to do for $key"
+      exit 0
+      ;;
+  esac
+  pr_number="$(rr_get '.pr.number')"
+  if [ "$pr_number" = "0" ] || [ "$pr_number" = "null" ]; then
+    die "phase-b: no PR recorded for $key (phase A must complete in real mode first)"
+  fi
+  branch="${BRANCH_PREFIX}${key}"
+  WT="$(wt_ensure "$key" "$branch")"
+  rr_set '.status' 'resolving'
+
+  local round prev_digest
+  round="$(rr_get '.rounds | length')"
+  prev_digest="$(rr_get '(.rounds | last | .digest) // ""')"
+
+  while [ "$round" -lt "$MAX_ROUNDS" ]; do
+    local n=$((round + 1))
+    wait_for_coderabbit "$pr_number"
+
+    local findings lanes
+    findings="$(collect_findings "$pr_number")"
+    printf '%s\n' "$findings" >"$STATE_DIR/logs/findings-round-$n.json"
+    lanes="$(CC_CONTRACT_JQ="$(contract_jq_lanes)" cc 'Read,Bash(gh api *),Bash(gh pr view *)' 10 \
+      "$(fixsmith_root)/prompts/triage_review.md" \
+      FINDINGS_JSON="$findings" PR_NUMBER="$pr_number")"
+
+    # escalate lane: never auto-fixed, stop immediately and loudly (SPEC §12)
+    if [ "$(printf '%s' "$lanes" | jq '.escalate | length')" != "0" ]; then
+      escalate "review escalation: $(printf '%s' "$lanes" | jq -r '[.escalate[].reason] | unique | join(", ")')"
+    fi
+
+    # clean exit: nothing actionable → ack, resolve threads, → reporting
+    if [ "$(printf '%s' "$lanes" | jq '.fix_now | length')" = "0" ]; then
+      ack_replies "$pr_number" "$lanes"
+      gh_pr_comment "$pr_number" "@coderabbitai resolve"
+      rr_set '.status' 'reporting'
+      log "phase-b: no remaining actionable findings after $round round(s) → reporting"
+      return 0
+    fi
+
+    local round_digest
+    round_digest="$(printf '%s' "$lanes" | jq -r '.fix_now[].fingerprint' | digest)"
+    if [ "$round_digest" = "$prev_digest" ]; then
+      escalate "oscillation: round $n produced the same fix_now set as round $round"
+    fi
+
+    local -a items
+    mapfile -t items < <(printf '%s' "$lanes" | jq -c '.fix_now[]')
+    local item task fix_out
+    for item in "${items[@]}"; do
+      task="$(jq -cn --argjson f "$item" '{kind: "finding", finding: $f}')"
+      fix_out="$(CC_CONTRACT_JQ="$(contract_jq_resolve)" cc 'Read,Grep,Glob,Edit,Write' 20 \
+        "$(fixsmith_root)/prompts/resolve_finding.md" TASK_JSON="$task")"
+      log "phase-b: $(printf '%s' "$item" | jq -r '.fingerprint') → $(printf '%s' "$fix_out" | jq -r '.notes' | head -c 120)"
+    done
+
+    if [ -z "$(git -C "$WT" status --porcelain)" ]; then
+      escalate "no-op fix in round $n"
+    fi
+    run_cmd_in_wt lint "${LINT_CMD:-}" || escalate "lint failed in round $n (see $STATE_DIR/logs/lint.log)"
+    run_cmd_in_wt test "${TEST_CMD:-}" || escalate "tests failed in round $n (see $STATE_DIR/logs/test.log)"
+
+    (cd "$WT" && git add -A && git commit -q -m "fix: address review round $n [$key]") ||
+      die "phase-b: git commit failed in round $n"
+    side_effect git -C "$WT" push origin "$branch"
+
+    rr_append_round "$(jq -cn --argjson n "$n" --arg digest "$round_digest" \
+      --argjson fixed "$(printf '%s' "$lanes" | jq '.fix_now | length')" \
+      --argjson acked "$(printf '%s' "$lanes" | jq '.ack | length')" \
+      --arg commit "$(git -C "$WT" rev-parse HEAD)" \
+      '{n: $n, digest: $digest, fixed: $fixed, acked: $acked, commit: $commit}')"
+    prev_digest="$round_digest"
+    round=$n
+  done
+  escalate "max rounds ($MAX_ROUNDS) reached on PR #$pr_number"
+}
+
 cmd_status() { # <key> — print a run.json summary (SPEC §5)
   local key="$1" run_file state_dir
   run_file="$(rr_path "$key")"
@@ -313,12 +524,20 @@ main() {
     phase-a)
       cmd_phase_a "$src" "$ref" "$key"
       ;;
+    phase-b)
+      cmd_phase_b "$key"
+      ;;
     run)
       cmd_phase_a "$src" "$ref" "$key"
-      log "run: phase-b and report are not implemented yet (Phases 4-5) — stopping after phase A"
+      if [ "$(rr_get '.pr.number')" != "0" ]; then
+        cmd_phase_b "$key"
+      else
+        log "run: no PR recorded (DRY_RUN phase A) — skipping phase-b"
+      fi
+      log "run: report is not implemented yet (Phase 5) — stopping"
       ;;
-    phase-b | report)
-      die "pipeline.sh $cmd: not implemented yet (lands in Phases 4-5; key would be $key)"
+    report)
+      die "pipeline.sh $cmd: not implemented yet (lands in Phase 5; key would be $key)"
       ;;
     *)
       usage
