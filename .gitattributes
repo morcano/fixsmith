@@ -1,0 +1,2 @@
+# Bash scripts must stay LF everywhere — CRLF breaks them under Linux/WSL2.
+* text=auto eol=lf

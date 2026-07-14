@@ -6,9 +6,9 @@ Do not start the next phase in the same session.
 
 ## Phase 0 — Scaffold
 
-- [ ] Create the repository tree exactly per SPEC §4 (empty files where content comes later)
-- [ ] `.gitignore`: `state/`, `.env`, `*.log`
-- [ ] `.env.example` per SPEC §9; `profiles/generic.env` and `profiles/laravel.env`
+- [x] Create the repository tree exactly per SPEC §4 (empty files where content comes later)
+- [x] `.gitignore`: `state/`, `.env`, `*.log`
+- [x] `.env.example` per SPEC §9; `profiles/generic.env` and `profiles/laravel.env`
       (`TEST_CMD`, `LINT_CMD`)
 - [ ] `LICENSE` (MIT), `README.md` stub: what/why, status badge "pre-alpha", link to SPEC
 - [ ] CI (GitHub Actions): shellcheck + shfmt check + `bats test/` (empty suite passes)
