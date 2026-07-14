@@ -1,0 +1,10 @@
+{
+  "comments": [
+    {
+      "id": "9001",
+      "comment_text": "Repro confirmed on mobile Safari as well.",
+      "user": { "id": 42, "username": "qa.anna" },
+      "date": "1720900000000"
+    }
+  ]
+}

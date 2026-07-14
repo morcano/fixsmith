@@ -1,0 +1,40 @@
+{
+  "id": "abcdef1234567890",
+  "eventID": "abcdef1234567890",
+  "title": "TypeError: Cannot read properties of undefined (reading 'total')",
+  "message": "",
+  "dateCreated": "2026-07-13T09:15:00Z",
+  "entries": [
+    {
+      "type": "exception",
+      "data": {
+        "values": [
+          {
+            "type": "TypeError",
+            "value": "Cannot read properties of undefined (reading 'total')",
+            "stacktrace": {
+              "frames": [
+                {
+                  "function": "handleRequest",
+                  "filename": "app/router.js",
+                  "absPath": "/srv/app/router.js",
+                  "lineNo": 88,
+                  "colNo": 12,
+                  "inApp": true
+                },
+                {
+                  "function": "renderTotal",
+                  "filename": "app/checkout/summary.js",
+                  "absPath": "/srv/app/checkout/summary.js",
+                  "lineNo": 42,
+                  "colNo": 18,
+                  "inApp": true
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

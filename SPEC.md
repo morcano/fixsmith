@@ -377,3 +377,13 @@ Append entries here instead of silently deviating from the spec. Format:
   mechanism — chose the loud path per §2.3: `escalate("budget cap exceeded…")`,
   which records the reason in run.json, notes ticket/PR when they exist, and
   exits 2 (controlled escalation), distinct from `die`'s exit 1 (crash).
+- [2026-07-14] Ref shapes (§5) are underspecified at the edges: Sentry issue
+  URLs are rejected as refs (short IDs only, so one issue can't produce two
+  keys and defeat idempotency), and ClickUp custom task IDs (`BUG-123`) are
+  indistinguishable from Sentry short IDs — auto-detection prefers sentry and
+  `--source clickup` is required for those; the ClickUp `custom_task_ids`/
+  `team_id` API parameters stay unimplemented in v1.
+- [2026-07-14] §5 doesn't say what happens when Sentry enrichment of a ClickUp
+  ticket fails (stale link, missing SENTRY_* config) — chose best-effort:
+  WARN and continue without traces rather than failing the fetch; the
+  investigate gate then handles the reduced confidence as designed.

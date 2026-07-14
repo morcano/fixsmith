@@ -1,0 +1,9 @@
+{
+  "id": "86d3p8vyr",
+  "custom_id": null,
+  "name": "Checkout crashes on empty cart",
+  "text_content": "Steps: open the cart with zero items, click checkout. Page crashes. Trace: https://acme.sentry.io/issues/1234501/",
+  "description": "Steps: open the cart with zero items, click checkout. Page crashes. Trace: https://acme.sentry.io/issues/1234501/",
+  "status": { "status": "open" },
+  "url": "https://app.clickup.com/t/86d3p8vyr"
+}

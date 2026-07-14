@@ -1,0 +1,148 @@
+#!/usr/bin/env bats
+# Source adapters (§6.0): ref auto-detection, sentry + clickup happy paths,
+# 404s, and Sentry-link enrichment (SPEC §5 Incident sources).
+
+load helpers
+
+FIX="$BATS_TEST_DIRNAME/fixtures"
+SENTRY_SH="$BATS_TEST_DIRNAME/../adapters/source/sentry.sh"
+CLICKUP_SH="$BATS_TEST_DIRNAME/../adapters/source/clickup.sh"
+
+setup() {
+  fixsmith_test_setup
+  export FAKE_CURL_MAP="$TEST_TMP/curl.map"
+  export SENTRY_AUTH_TOKEN=fake-sentry-token
+  export SENTRY_ORG=acme
+  export CLICKUP_TOKEN=fake-clickup-token
+}
+
+teardown() { fixsmith_test_teardown; }
+
+@test "src_detect: ref auto-detection table" {
+  [ "$(src_detect PROJ-123)" = sentry ]
+  [ "$(src_detect SHOP-4F2)" = sentry ]
+  [ "$(src_detect 86d3p8vyr)" = clickup ]
+  [ "$(src_detect '#86d3p8vyr')" = clickup ]
+  [ "$(src_detect 'https://app.clickup.com/t/86d3p8vyr')" = clickup ]
+  run src_detect 'https://acme.sentry.io/issues/1234501/'
+  [ "$status" -ne 0 ] # sentry URLs are rejected: short IDs only (SPEC §12)
+  run src_detect 'not a ref!!'
+  [ "$status" -ne 0 ]
+}
+
+@test "src_external_id and incident_key produce canonical §6.0 values" {
+  [ "$(src_external_id sentry shop-4f2)" = SHOP-4F2 ]
+  [ "$(src_external_id clickup 'https://app.clickup.com/t/86d3p8vyr?comment=1')" = 86d3p8vyr ]
+  [ "$(src_external_id clickup 'https://app.clickup.com/t/86d3p8vyr/')" = 86d3p8vyr ]
+  [ "$(src_external_id clickup '#86d3p8vyr')" = 86d3p8vyr ]
+  [ "$(incident_key sentry SHOP-4F2)" = sentry-shop-4f2 ]
+  [ "$(incident_key clickup 86d3p8vyr)" = clickup-86d3p8vyr ]
+}
+
+@test "sentry adapter: short-ID happy path produces a §6.0 incident" {
+  cat >"$FAKE_CURL_MAP" <<EOF
+/shortids/SHOP-4F2/|$FIX/sentry_shortid.json|0
+/issues/1234501/events/latest/|$FIX/sentry_event_latest.json|0
+/issues/1234501/|$FIX/sentry_issue.json|0
+EOF
+  out="$("$SENTRY_SH" SHOP-4F2)"
+  printf '%s' "$out" | jq -e '
+    .source == "sentry"
+    and .external_id == "SHOP-4F2"
+    and .key == "sentry-shop-4f2"
+    and .url == "https://acme.sentry.io/issues/1234501/"
+    and (.stack_traces | length) == 1
+    and (.links.sentry | length) == 1'
+  [[ "$(printf '%s' "$out" | jq -r '.stack_traces[0]')" == *"renderTotal (app/checkout/summary.js:42)"* ]]
+  grep -Fq 'Bearer fake-sentry-token' "$FAKE_CURL_LOG"
+}
+
+@test "sentry adapter: lowercase short id is canonicalized before lookup" {
+  cat >"$FAKE_CURL_MAP" <<EOF
+/shortids/SHOP-4F2/|$FIX/sentry_shortid.json|0
+/issues/1234501/events/latest/|$FIX/sentry_event_latest.json|0
+/issues/1234501/|$FIX/sentry_issue.json|0
+EOF
+  out="$("$SENTRY_SH" shop-4f2)"
+  printf '%s' "$out" | jq -e '.key == "sentry-shop-4f2"'
+}
+
+@test "sentry adapter: issue-URL ref (enrichment mode) skips short-ID lookup" {
+  cat >"$FAKE_CURL_MAP" <<EOF
+/issues/1234501/events/latest/|$FIX/sentry_event_latest.json|0
+/issues/1234501/|$FIX/sentry_issue.json|0
+EOF
+  out="$("$SENTRY_SH" 'https://acme.sentry.io/issues/1234501/')"
+  printf '%s' "$out" | jq -e '.key == "sentry-shop-4f2" and (.stack_traces | length) == 1'
+}
+
+@test "sentry adapter: 404 on short-ID lookup dies loudly" {
+  cat >"$FAKE_CURL_MAP" <<EOF
+/shortids/NOPE-1/||22
+EOF
+  run "$SENTRY_SH" NOPE-1
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"short ID lookup failed for NOPE-1"* ]]
+}
+
+@test "clickup adapter: happy path without sentry links" {
+  cat >"$FAKE_CURL_MAP" <<EOF
+/task/86d3p8vyr/comment|$FIX/clickup_comments.json|0
+/task/86d3p8vyr|$FIX/clickup_task.json|0
+EOF
+  out="$("$CLICKUP_SH" 'https://app.clickup.com/t/86d3p8vyr')"
+  printf '%s' "$out" | jq -e '
+    .source == "clickup"
+    and .external_id == "86d3p8vyr"
+    and .key == "clickup-86d3p8vyr"
+    and .title == "Checkout crashes on empty cart"
+    and (.stack_traces | length) == 0
+    and (.links.sentry | length) == 0'
+  [[ "$(printf '%s' "$out" | jq -r '.description')" == *"qa.anna: Repro confirmed on mobile Safari"* ]]
+}
+
+@test "clickup adapter: embedded sentry link enriches stack traces" {
+  cat >"$FAKE_CURL_MAP" <<EOF
+/task/86d3p8vyr/comment|$FIX/clickup_comments.json|0
+/task/86d3p8vyr|$FIX/clickup_task_sentry.json|0
+/issues/1234501/events/latest/|$FIX/sentry_event_latest.json|0
+/issues/1234501/|$FIX/sentry_issue.json|0
+EOF
+  out="$("$CLICKUP_SH" 86d3p8vyr)"
+  printf '%s' "$out" | jq -e '
+    (.stack_traces | length) == 1
+    and (.links.sentry | length) == 1
+    and (.links.sentry[0] | contains("1234501"))'
+  [[ "$(printf '%s' "$out" | jq -r '.stack_traces[0]')" == *"summary.js:42"* ]]
+}
+
+@test "clickup adapter: enrichment is skipped loudly without SENTRY_* config" {
+  unset SENTRY_AUTH_TOKEN
+  cat >"$FAKE_CURL_MAP" <<EOF
+/task/86d3p8vyr/comment|$FIX/clickup_comments.json|0
+/task/86d3p8vyr|$FIX/clickup_task_sentry.json|0
+EOF
+  out="$("$CLICKUP_SH" 86d3p8vyr 2>"$TEST_TMP/stderr.log")"
+  printf '%s' "$out" | jq -e '(.stack_traces | length) == 0 and (.links.sentry | length) == 1'
+  grep -Fq 'skipping enrichment' "$TEST_TMP/stderr.log"
+}
+
+@test "clickup adapter: a dead sentry link warns but keeps the incident" {
+  cat >"$FAKE_CURL_MAP" <<EOF
+/task/86d3p8vyr/comment|$FIX/clickup_comments.json|0
+/task/86d3p8vyr|$FIX/clickup_task_sentry.json|0
+/issues/1234501/||22
+EOF
+  out="$("$CLICKUP_SH" 86d3p8vyr 2>"$TEST_TMP/stderr.log")"
+  printf '%s' "$out" | jq -e '(.stack_traces | length) == 0 and .key == "clickup-86d3p8vyr"'
+  grep -Fq 'enrichment failed' "$TEST_TMP/stderr.log"
+}
+
+@test "clickup adapter: 404 on task fetch dies loudly" {
+  cat >"$FAKE_CURL_MAP" <<EOF
+/task/deadbeef||22
+EOF
+  run "$CLICKUP_SH" deadbeef
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"task fetch failed for deadbeef"* ]]
+}

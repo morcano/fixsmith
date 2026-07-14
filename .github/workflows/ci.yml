@@ -19,7 +19,7 @@ jobs:
           sudo apt-get install -y -qq shellcheck shfmt bats
 
       - name: shellcheck
-        run: shellcheck install.sh bin/* adapters/source/*.sh adapters/tracker/*.sh test/bin/*
+        run: shellcheck -x install.sh bin/* adapters/source/*.sh adapters/tracker/*.sh test/bin/*
 
       - name: shfmt check
         run: shfmt -i 2 -ci -d install.sh bin adapters test/bin/*

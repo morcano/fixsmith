@@ -1,0 +1,11 @@
+{
+  "organizationSlug": "acme",
+  "projectSlug": "shop",
+  "groupId": "1234501",
+  "shortId": "SHOP-4F2",
+  "group": {
+    "id": "1234501",
+    "shortId": "SHOP-4F2",
+    "title": "TypeError: Cannot read properties of undefined (reading 'total')"
+  }
+}

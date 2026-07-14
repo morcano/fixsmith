@@ -36,10 +36,10 @@ Do not start the next phase in the same session.
 
 - [x] Source adapter interface + ref auto-detection (`PROJ-123` → sentry; ClickUp task
       URL/ID → clickup; `--source` override); `KEY` slug helper per SPEC §6.0
-- [ ] `adapters/source/sentry.sh` → incident.json (short-ID lookup + latest event with
+- [x] `adapters/source/sentry.sh` → incident.json (short-ID lookup + latest event with
       stack trace). Verify endpoint paths against current Sentry API docs before
       implementing; record them in a comment
-- [ ] `adapters/source/clickup.sh` → incident.json (task + description + comments;
+- [x] `adapters/source/clickup.sh` → incident.json (task + description + comments;
       extract embedded Sentry links and enrich via the sentry adapter). Verify current
       ClickUp API paths the same way
 - [ ] Tracker adapter interface: `tracker::create_ticket`, `tracker::update_ticket`,
