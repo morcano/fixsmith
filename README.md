@@ -1,39 +1,194 @@
 # fixsmith
 
-![status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-red)
+![status: alpha](https://img.shields.io/badge/status-alpha-orange)
+![version](https://img.shields.io/badge/version-0.1.0-blue)
 ![license: MIT](https://img.shields.io/badge/license-MIT-blue)
+![runs on: Linux | macOS | WSL2](https://img.shields.io/badge/runs%20on-Linux%20%7C%20macOS%20%7C%20WSL2-lightgrey)
 
 A source-agnostic **incident-to-PR orchestrator**: turns incidents — Sentry
-issues, ClickUp bug tickets, more sources via adapters — into reviewed **draft**
-pull requests, with a human always making the final call.
+issues, ClickUp bug tickets, more sources via adapters — into reviewed
+**draft** pull requests, with a human always making the final call.
 
 **Why:** most production incidents with a clear stack trace have a small,
 mechanical fix — but someone still has to investigate, patch, open a PR, and
 shepherd the review. fixsmith automates exactly that happy path and *loudly
-escalates everything else*: bash owns the control flow (loops, gates, retries,
-idempotency), Claude Code in headless mode owns the judgment (investigate /
-triage / fix / report), and merging is never automatic.
+escalates everything else*. Bash owns the control flow (loops, gates,
+retries, idempotency); Claude Code in headless mode owns the judgment
+(investigate / triage / fix / report); merging is never automatic.
 
-> **Status: pre-alpha.** Under active construction, phase by phase — see
-> [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md). Nothing works end-to-end yet.
-
-## Read first
-
-- [SPEC.md](SPEC.md) — architecture, pipeline, JSON contracts. The source of truth.
-- [CLAUDE.md](CLAUDE.md) — engineering conventions for contributors.
-
-## Quickstart (will stabilize post-alpha)
-
-```sh
-./install.sh          # dependency doctor: bash>=4, git, jq, curl, gh, envsubst, claude
-cp .env.example .env  # fill in tokens and target repo settings
+```
+  incident ref ──▶ phase A ──────────────────────────▶ phase B ─────────▶ report
+  (Sentry short    fetch → investigate → gate ─┐       wait for review    render HTML
+   ID or ClickUp   ensure ticket → fix →       │       triage findings    attach to ticket
+   task URL/ID)    lint+test → draft PR        │       fix / ack / …      comment on PR
+                                               ▼       (bounded loop)          │
+                                           escalate ◀──── any guard ──────┘    ▼
+                                           (ticket note + PR comment,        done
+                                            status=escalated, stop)     (human merges)
 ```
 
-## Manual real-mode checklist — Phase A
+1. **Investigates** the incident in an isolated `git worktree` (read-only)
+   and produces a structured verdict: root cause, confidence, risk flags,
+   fix plan.
+2. **Gates** the verdict deterministically (`jq -e`). Only unambiguous,
+   low-risk fixes proceed; everything else escalates to a human via a
+   tracker ticket.
+3. **Executes** the happy path: creates *or binds* the tracker ticket,
+   applies the fix, runs your lint/test commands, commits, pushes, opens a
+   **draft** PR, requests a CodeRabbit review.
+4. **Resolves review findings** in a bounded loop with hard anti-ping-pong
+   guards (round cap, oscillation digest, no-op detection, budget cap).
+5. **Reports**: renders a standalone HTML report from the run record and
+   attaches it to the ticket.
+6. **Stops.** The pipeline never merges, never closes PRs, never deletes
+   branches.
 
-Everything below `DRY_RUN=1` is exercised by `bats test/`. To validate Phase A
-against real services, use a **throwaway target repo and a throwaway issue** —
-never a production project:
+[SPEC.md](SPEC.md) is the source of truth for all of the above;
+[CONTRIBUTING.md](CONTRIBUTING.md) explains the rules for changing it.
+
+## Quickstart — five steps
+
+```sh
+# 1. clone next to the project you want fixed ("target repo")
+git clone https://github.com/you/fixsmith && cd fixsmith
+
+# 2. check dependencies (bash>=4, git, jq, curl, gh, envsubst, claude)
+./install.sh
+
+# 3. see the whole pipeline work — no tokens, no network, all fakes
+./examples/demo.sh
+
+# 4. configure for real use
+cp .env.example .env    # fill in: PROJECT_PATH, GITHUB_ORG/REPO, SENTRY_* or CLICKUP_*
+
+# 5. first run — always dry-run first, against a throwaway issue
+DRY_RUN=1 ./bin/pipeline.sh phase-a PROJ-123
+./bin/pipeline.sh run PROJ-123
+```
+
+`<ref>` is a Sentry short ID (`PROJ-123`) or a ClickUp task URL/ID; the
+source is auto-detected by shape (`--source sentry|clickup` overrides, e.g.
+for ClickUp custom task IDs that look like Sentry short IDs).
+
+## The demo
+
+`./examples/demo.sh` runs phase A → phase B → report end to end in a
+disposable sandbox. The `claude`/`gh`/`curl` binaries are PATH-shimmed fakes
+serving canned fixtures, and `DRY_RUN=1` logs every side effect as the exact
+command it *would* run:
+
+```text
+== phase A: fetch → investigate → gate → ticket → fix → draft PR ==
+[…] phase-a: gate passed for sentry-shop-4f2
+[…] tracker[none]: create_ticket title='[autopilot] TypeError: …'
+[…] DRY_RUN: git -C /tmp/…/wt push -u origin fix/sentry-shop-4f2
+[…] DRY_RUN: gh pr create --draft --base main --head fix/sentry-shop-4f2 …
+
+== final status ==
+key:      sentry-shop-4f2
+status:   done
+pr:       #42 https://github.com/acme/shop/pull/42
+rounds:   1
+budget:   $0.26 over 6 call(s)
+```
+
+(An asciinema recording of this is on the roadmap — run it locally
+meanwhile; it finishes in seconds.)
+
+## Commands
+
+| Command                        | What it does                                             |
+|--------------------------------|----------------------------------------------------------|
+| `pipeline.sh run <ref>`        | phase A → phase B → report (local convenience)           |
+| `pipeline.sh phase-a <ref>`    | fetch → investigate → gate → ticket → fix → draft PR     |
+| `pipeline.sh phase-b <ref>`    | resumable review loop (start it any time after phase A)  |
+| `pipeline.sh report <ref>`     | render + deliver the HTML report                         |
+| `pipeline.sh status <ref>`     | print the run-record summary                             |
+
+`phase-a` and `phase-b` are split on purpose: CodeRabbit reviews
+asynchronously in CI, so phase B can be started later — manually or from a
+scheduler — keyed entirely by `state/<KEY>/run.json`.
+
+**Exit codes:** `0` success or nothing-to-do (idempotent skip) · `1` hard
+error (`die`) · `2` controlled escalation · `64` usage error.
+
+## Configuration (`.env`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PROJECT_PATH` | `../your-app` | target repo (sibling clone; needs `origin/$BASE_BRANCH` fetched) |
+| `GITHUB_ORG` / `GITHUB_REPO` | — | where PRs go (`gh` must be authenticated) |
+| `SENTRY_ORG` / `SENTRY_AUTH_TOKEN` | — | Sentry source adapter (scope `event:read`) |
+| `TRACKER` | `none` | `clickup` \| `github` \| `none` (log-only, great for demos) |
+| `CLICKUP_TOKEN` / `CLICKUP_LIST_ID` | — | ClickUp source + tracker adapter |
+| `PROFILE` | `profiles/generic.env` | provides `TEST_CMD` / `LINT_CMD` (see `profiles/laravel.env`) |
+| `BASE_BRANCH` / `BRANCH_PREFIX` | `main` / `fix/` | branch `fix/<key>` is created from `origin/main` |
+| `CONF_THRESHOLD` | `0.8` | investigate confidence needed to auto-fix |
+| `MAX_ROUNDS` | `3` | review-loop round cap |
+| `REVIEW_TIMEOUT_MIN` / `POLL_INTERVAL_SEC` | `30` / `60` | CodeRabbit polling |
+| `BUDGET_USD_PER_CALL` / `BUDGET_USD_PER_RUN` | `0.50` / `3.00` | hard spend caps |
+| `CALL_TIMEOUT` / `MODEL` | `15m` / `sonnet` | per-judgment-call limits |
+| `VERIFY_CMD` | — | optional second-opinion hook (local reviewer CLI); one corrective pass on failure |
+| `PROTECTED_PATHS` | billing/migrations/auth globs | never auto-edited; see the hook below |
+| `DRY_RUN` | `0` | `1` = log every side effect instead of executing it |
+
+The environment always wins over `.env`, so `DRY_RUN=1 ./bin/pipeline.sh …`
+beats a `DRY_RUN=0` line in the file.
+
+## Safety model
+
+Summary of [SPEC §8](SPEC.md) — the full spec is normative:
+
+| Judgment call | allowedTools | max turns |
+|---|---|---|
+| investigate | `Read,Grep,Glob` | 12 |
+| triage_review | `Read,Bash(gh api *),Bash(gh pr view *)` | 10 |
+| resolve_finding | `Read,Grep,Glob,Edit,Write` | 20 |
+| write_report | `Read,Write` | 8 |
+
+- Every `claude -p` call gets the narrowest tool set that can do its job,
+  a per-call budget and timeout; the per-run budget cap aborts loudly.
+  `--dangerously-skip-permissions` never appears in core paths.
+- **Draft PRs only.** No merging, no closing PRs, no deleting branches.
+- The **risk-flag stop list** (`config/risk-flags.md`: auth, payments,
+  migration, secrets, external_api) is injected into every judgment call;
+  flagged code is never auto-fixed and security findings always escalate.
+- Every guard failure is a **loud escalation**: ticket note + PR comment
+  (`⚠ autopilot escalated: <reason>`) + `status: escalated` — never silent.
+- `DRY_RUN=1` exercises the entire pipeline while logging the exact
+  `git push` / `gh` / tracker commands instead of running them. Tokens never
+  reach the logs.
+- Optional hard backstop, independent of model judgment — a `PreToolUse`
+  deny-hook in the target repo that rejects edits to `PROTECTED_PATHS`:
+
+  ```sh
+  ./install.sh --hooks ../your-app   # writes .claude/settings.local.json (refuses to overwrite)
+  ```
+
+## State, idempotency, re-runs
+
+All state lives in `state/<KEY>/` where `KEY = <source>-<external_id>`
+(lowercased) — e.g. `sentry-shop-4f2`:
+
+```
+state/sentry-shop-4f2/
+├── run.json        # the run record (SPEC §6.3) — single source of state
+├── incident.json   # normalized incident (SPEC §6.0)
+├── report.html     # rendered report (after the report phase)
+├── wt/             # git worktree of the target repo on fix/<key>
+└── logs/           # lint/test/verify output, per-round findings
+```
+
+Re-running any phase is safe: phase A exits 0 if the run record, branch,
+open PR, or a ticket tagged `<KEY>` already exists (an `escalated` run may be
+retried after you fix the surroundings); phase B resumes at the recorded
+round; the report is idempotent once `done`. Nothing is ever created twice.
+
+## Manual real-mode checklist — phase A
+
+Everything under `DRY_RUN=1` is covered by `bats test/`. To validate against
+real services, use a **throwaway target repo and a throwaway issue** — never
+a production project:
 
 1. Create a small test repository on GitHub with a deliberate bug on `main`;
    clone it as a sibling directory of this repo.
@@ -48,11 +203,62 @@ never a production project:
    `state/<key>/run.json` and the `DRY_RUN:` log lines (exact commands).
 6. Real run: `./bin/pipeline.sh phase-a <SHORT-ID>`. Expected artifacts:
    branch `fix/<key>` pushed, a **draft** PR with the what-broke/what-was-done
-   body, an `@coderabbitai review` comment, `status: awaiting_review` in
-   `./bin/pipeline.sh status <SHORT-ID>`.
-7. Cleanup between attempts: close the draft PR and delete the remote branch
+   body, an `@coderabbitai review` comment, `status: awaiting_review`.
+7. Then `./bin/pipeline.sh phase-b <SHORT-ID>` once CodeRabbit reviews, and
+   `./bin/pipeline.sh report <SHORT-ID>` after a clean loop exit.
+8. Cleanup between attempts: close the draft PR and delete the remote branch
    yourself (the pipeline never does either), remove `state/<key>/`, and
    `git -C ../your-app worktree prune`.
+
+## FAQ
+
+**Windows?** Native Windows is unsupported — run everything under WSL2
+(`./install.sh` will tell you what's missing inside the distro). Keep line
+endings LF (the repo's `.gitattributes` enforces this).
+
+**`gh` says I'm not authenticated.** Run `gh auth login` (the doctor checks
+`gh auth status`). The token needs push access to `GITHUB_ORG/GITHUB_REPO`.
+
+**Why REST + tokens instead of MCP?** MCP OAuth is interactive and awkward
+for headless/CI runs; tokens in `.env` make the quickstart one step
+(SPEC §3). Sentry MCP (Seer analysis etc.) is a planned optional enhancement.
+
+**CodeRabbit never reviews my PR.** CodeRabbit skips auto-review for
+bot-authored PRs ("Review skipped / Bot user detected"). fixsmith posts
+`@coderabbitai review` explicitly after opening the PR, and once more if it
+sees the skip message while polling. If reviews still don't arrive, check
+that CodeRabbit is installed on the repo.
+
+**Why did my run escalate?** `./bin/pipeline.sh status <ref>` shows the
+reason (gate fail, oscillation, max rounds, budget cap, review timeout,
+failing tests, …). Escalations are terminal by design: fix the surroundings,
+then re-run — an `escalated` record does not block a retry, but an existing
+branch/PR/tagged ticket does (idempotency gate).
+
+**What does a run cost?** Each judgment call is capped by
+`BUDGET_USD_PER_CALL` and the run by `BUDGET_USD_PER_RUN`; actual spend is
+accumulated in `run.json.budget` and shown by `status` and in the report.
+
+## Repository layout
+
+```
+bin/pipeline.sh        entry point — all control flow and side effects
+bin/lib.sh             helpers: cc() wrapper, run-record IO, worktrees, gh
+prompts/               judgment prompts (JSON-only output contracts)
+adapters/source/       sentry.sh, clickup.sh → incident.json (SPEC §6.0)
+adapters/tracker/      clickup.sh, github_issues.sh (stub), none.sh
+config/risk-flags.md   stop list injected into every judgment call
+templates/             report.html, settings.hooks.json (deny-hook)
+profiles/              TEST_CMD/LINT_CMD presets (generic, laravel)
+examples/demo.sh       zero-config DRY_RUN walkthrough
+test/                  bats suite + fake claude/gh/curl shims + fixtures
+```
+
+## Roadmap (v1.1 candidates, SPEC §11)
+
+Issue discovery/scan mode · parallel issue processing · GitHub issues as an
+incident source · optional MCP integrations (Sentry Seer) · GitHub Issues
+tracker adapter. Auto-merge is a non-goal in every version.
 
 ## License
 
