@@ -1,0 +1,364 @@
+# fixsmith — Technical Specification
+
+> Working name — rename freely. A source-agnostic incident-to-PR orchestrator: turns
+> incidents (Sentry issues, ClickUp bug tickets — more sources via adapters) into
+> reviewed, ready-to-merge pull requests, with a human always making the final call.
+> Built on Claude Code headless mode. This document is the **source of truth**:
+> when code and spec disagree, the spec wins or must be explicitly amended.
+
+## 1. What it does
+
+Given an **incident reference** — a Sentry issue short ID or a ClickUp bug-ticket
+URL/ID — the pipeline:
+
+1. **Investigates** the issue in an isolated `git worktree` (read-only research step)
+   and produces a structured verdict: root cause, confidence, risk flags, fix plan.
+2. **Gates** the verdict deterministically. Only unambiguous, low-risk fixes proceed
+   automatically; everything else escalates to a human via a tracker ticket.
+3. **Executes** the happy path: creates **or binds** the tracker ticket (an incident
+   that arrived as a ClickUp bug ticket reuses it), applies the fix, commits, pushes,
+   opens a **draft** PR, requests a CodeRabbit review.
+4. **Resolves review findings** in a bounded loop: fetch CodeRabbit comments → triage
+   into lanes → fix actionable items → push → wait for re-review. Hard guards prevent
+   infinite ping-pong.
+5. **Reports**: renders an HTML report from the run-record (problem, root cause, fix,
+   findings addressed) and attaches it to the ticket.
+6. **Stops.** Merging is always a human decision. The pipeline never merges.
+
+## 2. Design philosophy (non-negotiable)
+
+These five principles resolve all design disputes in this codebase:
+
+1. **Bash owns control flow; Claude owns judgment.** Loops, counters, gates, retries,
+   polling and idempotency live in shell. Claude Code is invoked headless (`claude -p`)
+   only for judgment steps (investigate / triage / fix / report) and must return
+   machine-parseable JSON per the contracts in §6.
+2. **Claude edits, bash commits.** No judgment step ever runs `git commit`, `git push`,
+   `gh pr create`, or posts a comment. Every irreversible side effect happens in
+   `pipeline.sh`, after a `jq`-verifiable condition.
+3. **Conservative by default.** Draft PRs only. Never auto-merge. Risk-flagged code is
+   never auto-fixed. When any guard fires, escalate loudly — never fail silently.
+4. **Resumable and idempotent.** All state is keyed by the incident key (§6.0) in
+   `state/<KEY>/run.json`. Re-running any phase must not create duplicate tickets,
+   branches, PRs, or comments.
+5. **Minimal permissions per call.** Each `claude -p` invocation gets the narrowest
+   `--allowedTools` set that can do its job (§8). `--dangerously-skip-permissions` is
+   forbidden in core paths; a containerized CI profile may relax this, documented
+   separately.
+
+## 3. Deployment model
+
+The tool lives in its **own repository, sibling to the target project**
+(`PROJECT_PATH=../your-app`). Zero footprint in the target repo:
+
+- Judgment prompts are versioned `.md` files in this repo (`prompts/`), resolved with
+  `envsubst`, and piped to `claude -p`. They are **not** installed as skills into the
+  target repo. (Users who prefer in-repo skills can copy them to
+  `.claude/skills/<name>/SKILL.md` — the prompt text is compatible.)
+- The risk-flag stop list is injected per call via `--append-system-prompt` from
+  `config/risk-flags.md`, so it is present regardless of the target repo's setup.
+- Judgment calls run with the **worktree as cwd** (`(cd "$WT" && claude -p ...)`),
+  so the target repo's own `CLAUDE.md` (if any) loads naturally and project
+  conventions apply. `--bare` is never used (it would skip that discovery).
+- Optionally, `install.sh` can copy `templates/settings.hooks.json` (a `PreToolUse`
+  deny-hook for protected paths) into the target repo as a hard backstop.
+
+External services are accessed via **REST + tokens, not MCP, in v1**: Sentry via
+`SENTRY_AUTH_TOKEN`, ClickUp via `CLICKUP_TOKEN`, GitHub via authenticated `gh`.
+Rationale: MCP OAuth is interactive and awkward for headless/CI runs; tokens in `.env`
+make the OSS quickstart one step. Sentry MCP (Seer analysis etc.) is a v1.1 optional
+enhancement.
+
+## 4. Repository layout
+
+```
+sentry-autopilot/
+├── bin/
+│   ├── pipeline.sh            # entry point (see §5 subcommands)
+│   └── lib.sh                 # helpers; sourcing must have zero side effects
+├── prompts/
+│   ├── investigate.md         # → verdict JSON (contract §6.1)
+│   ├── triage_review.md       # → lanes JSON   (contract §6.2)
+│   ├── resolve_finding.md     # applies edits; outputs {"changed": bool, "notes": ""}
+│   └── write_report.md        # fills templates/report.html from run.json
+├── adapters/source/
+│   ├── sentry.sh              # issue + latest event by short ID → incident.json
+│   └── clickup.sh             # task + comments; extracts embedded Sentry links
+├── adapters/tracker/
+│   ├── clickup.sh             # create_ticket / update_ticket / attach_file (curl)
+│   ├── github_issues.sh       # optional alternative
+│   └── none.sh                # log-only (default for demos)
+├── config/
+│   └── risk-flags.md          # stop list injected via --append-system-prompt
+├── templates/
+│   ├── report.html            # placeholder-based report template
+│   └── settings.hooks.json    # optional PreToolUse backstop for target repo
+├── profiles/
+│   ├── generic.env            # TEST_CMD / LINT_CMD for arbitrary repos
+│   └── laravel.env            # php artisan test, pint, phpstan
+├── state/                     # gitignored: state/<KEY>/{run.json,incident.json,logs/}
+├── test/                      # bats tests + test/bin/ PATH shims (fake claude/gh/curl)
+├── .env.example
+├── install.sh                 # dependency doctor + optional hooks install
+├── SPEC.md  CLAUDE.md  IMPLEMENTATION_PLAN.md  PROMPT_kickoff.md
+└── LICENSE                    # MIT
+```
+
+## 5. Pipeline
+
+### Subcommands
+
+```
+./bin/pipeline.sh run     <ref>   # A → wait → B → report (local convenience)
+./bin/pipeline.sh phase-a <ref>   # sync part; exits after review is requested
+./bin/pipeline.sh phase-b <ref>   # resumable: wait/triage/fix loop
+./bin/pipeline.sh report  <ref>   # render + deliver report
+./bin/pipeline.sh status  <ref>   # print run.json summary
+```
+
+`<ref>` is a Sentry short ID (`PROJ-123`) or a ClickUp task URL/ID; the source is
+auto-detected by shape (`--source sentry|clickup` overrides).
+
+`phase-a` and `phase-b` are separated on purpose: CodeRabbit runs asynchronously in CI,
+so `phase-b` must be startable later, manually or from a scheduler, keyed by state.
+
+### Incident sources
+
+The core is source-agnostic: a source adapter fetches raw material and writes a
+normalized `state/<KEY>/incident.json` (contract §6.0), where
+`KEY = "<source>-<external_id>"` (lowercased) is the global idempotency key — it names
+the state dir, the branch suffix, the ticket tag, and the PR marker.
+
+- `sentry`: short-ID lookup, then the latest event with the full stack trace.
+- `clickup`: task + description + comments. If the text embeds Sentry links, the
+  adapter also pulls those events via the sentry adapter — a bug ticket with a Sentry
+  link yields the richest input (human context + trace). Human-written tickets without
+  traces will naturally produce lower investigate confidence and more escalations —
+  that is the gate working as intended. If a ticket lacks enough information to even
+  locate the code, the verdict must say so (`auto_fixable = false`), and the
+  escalation posts a clarifying question back to the ticket (reason
+  `insufficient_info`).
+
+### Phase A (synchronous)
+
+1. **Idempotency check**: if `state/<KEY>/run.json` exists with status ≠ `escalated`,
+   or branch `${BRANCH_PREFIX}<KEY>` / an open PR / a ticket tagged `<KEY>` already
+   exists → exit 0 with a log line. (Ticket lookup goes through the tracker adapter.)
+2. **Fetch incident**: dispatch to the source adapter (see Incident sources) →
+   `state/<KEY>/incident.json` (contract §6.0). (Implementer: verify Sentry short-ID
+   lookup and ClickUp task/comment endpoint paths against current API docs.)
+3. **Worktree**: `git -C $PROJECT_PATH worktree add -b ${BRANCH_PREFIX}<KEY> <WT>
+   origin/${BASE_BRANCH}`.
+4. **Investigate** (judgment): run `prompts/investigate.md` with cwd = worktree,
+   read-only tools. Input: path to `incident.json`. Output: verdict JSON → run.json.
+5. **Gate** (deterministic, in bash):
+   `jq -e '.auto_fixable and (.confidence >= $thr) and (.risk_flags | length == 0)'`.
+    - **Fail** → tracker ticket with the verdict, status `escalated`, cleanup worktree, exit.
+    - **Pass** → continue.
+6. **Ensure ticket**: if the incident already lives in the configured tracker
+   (`incident.source == TRACKER`, e.g. a ClickUp bug ticket with `TRACKER=clickup`),
+   bind to it and post the verdict + fix plan as a comment; otherwise
+   `tracker::create_ticket` with incident link + root cause + fix plan. Either way,
+   `run.json.ticket` points at the canonical ticket.
+7. **Fix** (judgment): `prompts/resolve_finding.md` with edit tools, input = verdict.
+   Then bash runs `$LINT_CMD` and `$TEST_CMD` from the active profile; on failure →
+   escalate (update ticket, status `escalated`, stop). If `VERIFY_CMD` is set (an
+   optional second-opinion hook — e.g. a local Codex/CodeRabbit CLI pass), run it: on
+   non-zero exit, feed its stdout **once** to `prompts/resolve_finding.md` for a
+   corrective pass and re-run all checks; a second failure → escalate.
+8. **Commit & push** (bash): conventional-commit message referencing `<KEY>`.
+9. **Draft PR** (bash): `gh pr create --draft --base "$BASE_BRANCH"`; title =
+   `${PR_TITLE_PREFIX}` + summary (e.g. `[Auto] Fix null guard in …`); body from a
+   template: what broke (root cause), what was done (fix summary), incident + ticket
+   links. Save PR number/URL to run.json.
+10. **Request review**: post `@coderabbitai review` as a PR comment — CodeRabbit skips
+    auto-review for bot-authored PRs ("Bot user detected"), so the trigger is explicit
+    and unconditional. Status → `awaiting_review`.
+
+### Phase B (resumable, bounded loop)
+
+```
+round = run.json.rounds | length
+while round < MAX_ROUNDS:
+    wait_for_coderabbit(pr)              # poll; timeout → escalate("review timeout")
+    lanes = triage(pr)                   # judgment → lanes JSON (§6.2)
+    if lanes.escalate not empty:         # risk/security/heavy-lift findings
+        escalate("review escalation")    # ticket note + stop; ack/fix others first is OK
+    if lanes.fix_now is empty:
+        reply to each lanes.ack item (bash, gh api, idempotent per fingerprint)
+        post "@coderabbitai resolve"     # only now — it closes ALL threads
+        break → status "reporting"
+    digest = sha256(sorted fingerprints of fix_now)
+    if digest == previous round digest:  escalate("oscillation")
+    apply fixes (judgment, per fix_now item, in worktree)
+    if git diff is empty:                escalate("no-op fix")
+    run $LINT_CMD && $TEST_CMD           # fail → escalate("tests failed in round N")
+    bash commits & pushes                # CodeRabbit re-reviews on push
+    append round record to run.json
+if round == MAX_ROUNDS: escalate("max rounds")
+```
+
+**`wait_for_coderabbit(pr)`**: poll `gh pr view --json reviews,comments` every
+`POLL_INTERVAL_SEC`, up to `REVIEW_TIMEOUT_MIN`, for a `coderabbitai[bot]` review or
+summary comment newer than the last pushed commit's timestamp. If a "Review skipped /
+Bot user detected" message appears instead, post `@coderabbitai review` once and keep
+polling.
+
+**Triage data sources** (all three, merged by the triage prompt):
+- REST inline review comments (`gh api repos/:o/:r/pulls/:n/comments`, filter
+  `user.login == "coderabbitai[bot]"`) — carry type/severity badges, "Prompt for AI
+  Agents" blocks, committable suggestions.
+- GraphQL `reviewThreads` — only `isResolved == false` threads are in scope; this is
+  the natural "what remains" key between rounds.
+- The summary comment (`issues/:n/comments`) — "Actionable comments posted: N" plus
+  the collapsed nitpick section.
+
+**Lane policy**: security-flagged and risk-flag-touching findings are **never** fixed
+automatically — always `escalate`, even at low severity. Nitpicks / low-value /
+false-positive items go to `ack` with a short reasoned reply; the loop never chases
+them with commits.
+
+**Escalation** (single helper): update ticket with reason + run.json snapshot link,
+set status `escalated`, post a PR comment `⚠ autopilot escalated: <reason>`, stop.
+Escalation is a terminal, loud state — never silent.
+
+### Report
+
+Render `templates/report.html` by substituting placeholders from `run.json`
+(problem, incident link, root cause, fix summary, per-round findings table, PR/ticket
+links, cost). Deliver via `tracker::attach_file` + a PR comment with the summary.
+Status → `done`.
+
+## 6. JSON contracts
+
+Contracts are law: any change requires updating this section and the bats fixtures in
+the same commit. Judgment prompts must demand **JSON only, no prose, no code fences**.
+
+### 6.0 incident (source adapters)
+
+```json
+{
+  "source": "sentry|clickup",
+  "external_id": "PROJ-4F2 | 86d3p8vyr",
+  "key": "sentry-proj-4f2",
+  "url": "https://…",
+  "title": "",
+  "description": "prose and/or event message",
+  "stack_traces": [],
+  "links": {"sentry": [], "other": []}
+}
+```
+`key` = lowercase `"<source>-<external_id>"` — the global idempotency key.
+
+### 6.1 verdict (investigate)
+
+```json
+{
+  "incident_key": "sentry-proj-4f2",
+  "root_cause": "1–3 sentences",
+  "confidence": 0.0,
+  "auto_fixable": true,
+  "files": ["relative/path.php"],
+  "risk_flags": [],
+  "fix_plan": "imperative steps, minimal diff"
+}
+```
+`risk_flags` values: `auth`, `payments`, `migration`, `secrets`, `external_api`.
+
+### 6.2 lanes (triage_review)
+
+```json
+{
+  "fix_now":  [{"fingerprint": "path:line:sha1(body)", "path": "", "line": 0,
+    "severity": "critical|major|minor", "fix_prompt": "from 'Prompt for AI Agents'"}],
+  "ack":      [{"fingerprint": "", "comment_id": 0, "reply": "reasoned decline/ack"}],
+  "escalate": [{"fingerprint": "", "reason": "security | risk_flag:<name> | heavy_lift"}]
+}
+```
+
+### 6.3 run-record (`state/<ID>/run.json`)
+
+```json
+{
+  "incident": {"source": "", "external_id": "", "key": "", "url": ""},
+  "status": "phase_a|awaiting_review|resolving|reporting|done|escalated",
+  "verdict": {}, "ticket": {"id": "", "url": ""}, "pr": {"number": 0, "url": ""},
+  "rounds": [{"n": 1, "digest": "sha256", "fixed": 0, "acked": 0, "commit": ""}],
+  "escalation": null,
+  "report": {"path": "", "delivered": false},
+  "budget": {"usd_spent": 0.0, "calls": 0}
+}
+```
+
+## 7. The `cc()` wrapper (lib.sh)
+
+Single choke point for all judgment calls:
+
+```
+cc <allowed_tools> <max_turns> <prompt_file> [VAR=value ...]
+```
+
+- Resolves `${PLACEHOLDERS}` in the prompt file via `envsubst` (explicit var list).
+- Runs `(cd "$WT" && timeout "$CALL_TIMEOUT" claude -p "$prompt" \
+    --output-format json --allowedTools "$tools" --max-turns "$turns" \
+    --max-budget-usd "$BUDGET_USD_PER_CALL" --model "$MODEL" \
+    --append-system-prompt "$(cat config/risk-flags.md)")`.
+- Retries transient failures 3× with 30/60/90 s backoff (network/API errors only —
+  not `is_error` results).
+- Parses the envelope: fail hard on `.is_error == true`; accumulate `.total_cost_usd`
+  into run.json budget; abort the run when `budget.usd_spent > BUDGET_USD_PER_RUN`;
+  echo `.result` (which itself must parse as JSON per contract — validate with `jq -e`).
+
+## 8. Safety model
+
+Per-call tool scoping (prefix rules use a significant space before `*`):
+
+| Call            | allowedTools                                   | max-turns |
+|-----------------|------------------------------------------------|-----------|
+| investigate     | `Read,Grep,Glob`                               | 12        |
+| triage_review   | `Read,Bash(gh api *),Bash(gh pr view *)`       | 10        |
+| resolve_finding | `Read,Grep,Glob,Edit,Write`                    | 20        |
+| write_report    | `Read,Write`                                   | 8         |
+
+Plus: per-call `--max-budget-usd` and `timeout`; per-run budget cap; `DRY_RUN=1` mode
+where all side-effect helpers (git push, gh mutations, tracker curl) log instead of
+executing — the full happy path must be exercisable in DRY_RUN. The optional
+`PreToolUse` hook denies Edit/Write on `PROTECTED_PATHS` globs (billing, migrations,
+auth) independently of model judgment.
+
+## 9. Configuration (`.env.example`)
+
+```
+GITHUB_ORG= GITHUB_REPO= PROJECT_PATH=../your-app
+SENTRY_ORG= SENTRY_PROJECT= SENTRY_AUTH_TOKEN=
+TRACKER=none                # clickup | github | none
+CLICKUP_TOKEN= CLICKUP_LIST_ID=
+PROFILE=profiles/generic.env
+BASE_BRANCH=main  BRANCH_PREFIX=fix/  PR_TITLE_PREFIX=
+VERIFY_CMD=                 # optional second-opinion hook (local reviewer CLI)
+CONF_THRESHOLD=0.8  MAX_ROUNDS=3
+REVIEW_TIMEOUT_MIN=30  POLL_INTERVAL_SEC=60  CALL_TIMEOUT=15m
+BUDGET_USD_PER_CALL=0.50  BUDGET_USD_PER_RUN=3.00  MODEL=sonnet
+PROTECTED_PATHS="app/Billing/** database/migrations/** app/Auth/**"
+DRY_RUN=0
+```
+
+## 10. Dependencies & portability
+
+`bash ≥ 4`, `git`, `jq`, `curl`, `gh` (authenticated), `envsubst` (gettext),
+`claude` (Claude Code CLI, authenticated). Linux/macOS/WSL2; native Windows is
+unsupported — Windows users run under WSL2. `install.sh` doctor-checks all of the
+above and prints fix hints.
+
+## 11. Non-goals (v1)
+
+Auto-merge (never, any version). Issue discovery/scan mode (`scan` subcommand — v1.1;
+v1 takes an explicit short ID). Parallel issue processing (worktrees make it cheap
+later; out of scope now). Multi-repo orchestration. Fixing anything that touches risk
+flags. MCP integrations (v1.1, optional). Incident sources beyond Sentry and ClickUp
+(e.g. GitHub issues as input — v1.1).
+
+## 12. Open questions
+
+Append entries here instead of silently deviating from the spec. Format:
+`- [date] question — chosen conservative interpretation`.
