@@ -12,7 +12,7 @@ Do not start the next phase in the same session.
       (`TEST_CMD`, `LINT_CMD`)
 - [x] `LICENSE` (MIT), `README.md` stub: what/why, status badge "pre-alpha", link to SPEC
 - [ ] CI (GitHub Actions): shellcheck + shfmt check + `bats test/` (empty suite passes)
-- [ ] `install.sh` doctor: verify bash≥4, git, jq, curl, gh auth, envsubst, claude; print fix hints
+- [x] `install.sh` doctor: verify bash≥4, git, jq, curl, gh auth, envsubst, claude; print fix hints
 
 **Accept:** fresh clone → `./install.sh` reports OK/misses correctly; CI green.
 
