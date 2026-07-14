@@ -104,6 +104,7 @@ meanwhile; it finishes in seconds.)
 | `pipeline.sh phase-b <ref>`    | resumable review loop (start it any time after phase A)  |
 | `pipeline.sh report <ref>`     | render + deliver the HTML report                         |
 | `pipeline.sh status <ref>`     | print the run-record summary                             |
+| `pipeline.sh scan`             | discovery sweep: list matching Sentry issues → phase A each (bounded) |
 
 `phase-a` and `phase-b` are split on purpose: CodeRabbit reviews
 asynchronously in CI, so phase B can be started later — manually or from a
@@ -183,6 +184,37 @@ Re-running any phase is safe: phase A exits 0 if the run record, branch,
 open PR, or a ticket tagged `<KEY>` already exists (an `escalated` run may be
 retried after you fix the surroundings); phase B resumes at the recorded
 round; the report is idempotent once `done`. Nothing is ever created twice.
+
+## Continuous operation — scan + a scheduler
+
+`pipeline.sh scan` discovers incidents itself: it lists Sentry issues
+matching `SCAN_QUERY` (default `is:unresolved`), newest first, capped at
+`SCAN_MAX_PER_SWEEP` (default 5), and runs phase A for each. Idempotency
+makes re-sweeping safe and cheap — anything with an existing run record,
+branch, PR, or tagged ticket exits immediately without spending budget.
+Escalations are per-incident outcomes and don't stop a sweep; the sweep ends
+by listing runs that are waiting on review (`pending review → …phase-b <ref>`)
+so a scheduler knows what to do next. Exit 1 only when a hard failure occurred.
+
+Drive it with cron inside WSL (no Claude Code session needed — the pipeline
+invokes `claude -p` headless itself):
+
+```
+*/30 * * * * cd /path/to/fixsmith && ./bin/pipeline.sh scan >> state/scan.log 2>&1
+```
+
+…or with a Claude Code `/loop` when you want a narrated, supervised sweep:
+
+```
+/loop 30m run `./bin/pipeline.sh scan`, then run `phase-b <ref>` for each pending-review
+ref it lists; summarize new PRs and escalations; stop the loop if anything escalates
+```
+
+**Before scheduling anything:** run one sweep as `DRY_RUN=1 ./bin/pipeline.sh
+scan` with a small `SCAN_MAX_PER_SWEEP` and read the output. Every new
+incident can spend up to `BUDGET_USD_PER_RUN`, and every gate-fail files a
+tracker ticket — on a noisy Sentry project the first sweep is the expensive
+and chatty one.
 
 ## Manual real-mode checklist — phase A
 

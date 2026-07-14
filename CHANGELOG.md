@@ -4,6 +4,18 @@ All notable changes to fixsmith are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **`pipeline.sh scan` (v1.1)** — bounded discovery sweep: lists Sentry
+  issues matching `SCAN_QUERY` (default `is:unresolved`, newest first,
+  capped by `SCAN_MAX_PER_SWEEP`) and runs phase A for each; escalations
+  don't stop a sweep, hard failures continue but flip the exit code, and the
+  sweep ends by listing runs pending phase B for schedulers (cron / a
+  Claude Code loop). `adapters/source/sentry.sh --list` provides the issue
+  listing (endpoint verified 2026-07-15).
+
 ## [0.1.0] — 2026-07-15
 
 First working end-to-end alpha: incident in, reviewed draft PR + HTML report
