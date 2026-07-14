@@ -1,0 +1,10 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 2900,
+  "num_turns": 4,
+  "result": "{\"problem\": \"Opening the cart with zero items crashed the checkout page for every visitor.\", \"fix_summary\": \"renderTotal in app.txt now guards against a missing cart total, so empty carts render a zero total instead of crashing.\", \"review_summary\": \"CodeRabbit raised one actionable finding, fixed in round 1; one stylistic nitpick was acknowledged without a code change.\"}",
+  "total_cost_usd": 0.03,
+  "session_id": "fake-session"
+}

@@ -388,6 +388,12 @@ contract_jq_resolve() { # resolve_finding output (SPEC §4)
   printf '%s' '(.changed | type == "boolean") and (.notes | type == "string")'
 }
 
+contract_jq_report() { # §6.4
+  printf '%s' '(.problem | type == "string")
+    and (.fix_summary | type == "string")
+    and (.review_summary | type == "string")'
+}
+
 contract_jq_lanes() { # §6.2
   printf '%s' '(.fix_now | type == "array") and (.ack | type == "array")
     and (.escalate | type == "array")

@@ -293,6 +293,21 @@ the same commit. Judgment prompts must demand **JSON only, no prose, no code fen
 `escalation` is `null` until a guard fires; afterwards it is
 `{"reason": "", "at": "<ISO-8601 UTC>"}` (see §12).
 
+### 6.4 report narrative (write_report)
+
+```json
+{
+  "problem": "1-3 sentences: the user-visible impact, plain language",
+  "fix_summary": "what changed and why it resolves the root cause",
+  "review_summary": "how the review went (rounds, fixes, acks), or a no-rounds note"
+}
+```
+
+The narrative trio is the only judgment output of the report step; every other
+report field (links, cost, per-round table, root cause) is rendered
+deterministically by bash from run.json (see §12). Values are plain text —
+the renderer HTML-escapes them.
+
 ## 7. The `cc()` wrapper (lib.sh)
 
 Single choke point for all judgment calls:
@@ -414,3 +429,8 @@ Append entries here instead of silently deviating from the spec. Format:
   the conservative reading: escalate immediately, without fixing or acking
   the other lanes first, so no further commits land after a security/risk
   finding is on the table.
+- [2026-07-14] The Report section defined no output contract for
+  `write_report` — added §6.4: a minimal narrative trio (problem,
+  fix_summary, review_summary). All other report content is substituted
+  deterministically by bash from run.json, keeping the judgment surface (and
+  the golden-file test) small.
