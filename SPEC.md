@@ -290,6 +290,9 @@ the same commit. Judgment prompts must demand **JSON only, no prose, no code fen
 }
 ```
 
+`escalation` is `null` until a guard fires; afterwards it is
+`{"reason": "", "at": "<ISO-8601 UTC>"}` (see §12).
+
 ## 7. The `cc()` wrapper (lib.sh)
 
 Single choke point for all judgment calls:
@@ -362,3 +365,15 @@ flags. MCP integrations (v1.1, optional). Incident sources beyond Sentry and Cli
 
 Append entries here instead of silently deviating from the spec. Format:
 `- [date] question — chosen conservative interpretation`.
+
+- [2026-07-14] §6.3 did not specify the shape of a non-null `escalation` —
+  chose `{"reason": "", "at": "<ISO-8601 UTC>"}` and amended §6.3 accordingly;
+  the run-record path goes into the ticket-note text, not the contract.
+- [2026-07-14] §7 "retries transient failures 3× with 30/60/90 s backoff" is
+  ambiguous between 3 total attempts and 3 retries — chose 1 initial attempt +
+  up to 3 retries (max 4 invocations), sleeping 30/60/90 s before each retry.
+  Delays are overridable via `CC_RETRY_DELAYS` so the test suite stays fast.
+- [2026-07-14] §7 "abort the run" on a per-run budget breach does not name the
+  mechanism — chose the loud path per §2.3: `escalate("budget cap exceeded…")`,
+  which records the reason in run.json, notes ticket/PR when they exist, and
+  exits 2 (controlled escalation), distinct from `die`'s exit 1 (crash).

@@ -1,0 +1,105 @@
+#!/usr/bin/env bats
+# cc() wrapper (SPEC §7): envsubst resolution, retry/backoff, is_error,
+# budget accounting + per-run cap, result/contract validation.
+
+load helpers
+
+setup() {
+  fixsmith_test_setup
+  rr_init cc-test
+  export FAKE_CLAUDE_ENVELOPE="$BATS_TEST_DIRNAME/fixtures/envelope_ok.json"
+  PROMPT="$BATS_TEST_DIRNAME/fixtures/prompt_basic.md"
+}
+
+teardown() { fixsmith_test_teardown; }
+
+@test "cc happy path echoes .result and accounts cost into the run record" {
+  result="$(cc 'Read,Grep,Glob' 12 "$PROMPT" INCIDENT_JSON=/tmp/i.json)"
+  printf '%s' "$result" | jq -e '.ok == true'
+  [ "$(rr_get '.budget.calls')" = "1" ]
+  [ "$(rr_get '.budget.usd_spent')" = "0.05" ]
+}
+
+@test "cc passes the SPEC §7 flags to claude" {
+  cc 'Read,Grep,Glob' 12 "$PROMPT" INCIDENT_JSON=/tmp/i.json >/dev/null
+  grep -Fxq -- '--allowedTools' "$FAKE_CLAUDE_ARGS_LOG"
+  grep -Fxq 'Read,Grep,Glob' "$FAKE_CLAUDE_ARGS_LOG"
+  grep -Fxq -- '--max-turns' "$FAKE_CLAUDE_ARGS_LOG"
+  grep -Fxq '12' "$FAKE_CLAUDE_ARGS_LOG"
+  grep -Fxq -- '--max-budget-usd' "$FAKE_CLAUDE_ARGS_LOG"
+  grep -Fxq '0.50' "$FAKE_CLAUDE_ARGS_LOG"
+  grep -Fxq 'fake-model' "$FAKE_CLAUDE_ARGS_LOG"
+  grep -Fxq -- '--output-format' "$FAKE_CLAUDE_ARGS_LOG"
+}
+
+@test "cc resolves only the explicit placeholder list via envsubst" {
+  cc 'Read' 5 "$PROMPT" INCIDENT_JSON=/state/x/incident.json >/dev/null
+  grep -Fq 'incident file: /state/x/incident.json' "$FAKE_CLAUDE_ARGS_LOG"
+  grep -Fq 'home stays literal: $HOME' "$FAKE_CLAUDE_ARGS_LOG"
+}
+
+@test "cc rejects malformed VAR=value arguments" {
+  run cc 'Read' 5 "$PROMPT" not-a-pair
+  [ "$status" -ne 0 ]
+  run cc 'Read' 5 "$PROMPT" lower_case=1
+  [ "$status" -ne 0 ]
+}
+
+@test "cc retries transport failures with backoff, then succeeds" {
+  export FAKE_CLAUDE_FAIL_TIMES=2
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$FAKE_CLAUDE_COUNT_FILE")" = "3" ]
+}
+
+@test "cc dies after 1 attempt + 3 retries on persistent transport failure" {
+  export FAKE_CLAUDE_FAIL_TIMES=99
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$FAKE_CLAUDE_COUNT_FILE")" = "4" ]
+  [[ "$output" == *"failed after 4 attempts"* ]]
+}
+
+@test "cc fails hard on is_error without retrying, still accounting cost" {
+  export FAKE_CLAUDE_ENVELOPE="$BATS_TEST_DIRNAME/fixtures/envelope_error.json"
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$FAKE_CLAUDE_COUNT_FILE")" = "1" ]
+  [[ "$output" == *"is_error"* ]]
+  [ "$(rr_get '.budget.calls')" = "1" ]
+}
+
+@test "cc escalates when the per-run budget cap is breached" {
+  export BUDGET_USD_PER_RUN=1.00
+  cat >"$TEST_TMP/envelope.json" <<'EOF'
+{"type":"result","subtype":"success","is_error":false,"result":"{\"ok\":true}","total_cost_usd":0.75}
+EOF
+  export FAKE_CLAUDE_ENVELOPE="$TEST_TMP/envelope.json"
+  run cc 'Read' 5 "$PROMPT" # 0.75 <= 1.00 → fine
+  [ "$status" -eq 0 ]
+  run cc 'Read' 5 "$PROMPT" # 1.50 > 1.00 → escalate, exit 2
+  [ "$status" -eq 2 ]
+  [ "$(rr_get '.status')" = "escalated" ]
+  [[ "$(rr_get '.escalation.reason')" == "budget cap exceeded"* ]]
+  [[ "$output" == *"ESCALATE"* ]]
+}
+
+@test "cc rejects a result that is not valid JSON" {
+  cat >"$TEST_TMP/envelope.json" <<'EOF'
+{"type":"result","subtype":"success","is_error":false,"result":"Sorry, here is prose instead.","total_cost_usd":0.01}
+EOF
+  export FAKE_CLAUDE_ENVELOPE="$TEST_TMP/envelope.json"
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not valid JSON"* ]]
+}
+
+@test "cc validates the result against the CC_CONTRACT_JQ hook" {
+  export CC_CONTRACT_JQ='.ok == true'
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -eq 0 ]
+  export CC_CONTRACT_JQ='(.confidence | type) == "number"'
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"violates contract check"* ]]
+}

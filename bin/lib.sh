@@ -1,5 +1,310 @@
 #!/usr/bin/env bash
-# fixsmith helper library — functions only, prefixed by domain (rr_*, gh_*,
-# tracker::*, cc). Sourcing this file must have zero side effects (CLAUDE.md),
-# so it deliberately does NOT set shell options; executable callers do that.
-# Implemented in Phase 1 of IMPLEMENTATION_PLAN.md.
+# fixsmith helper library — functions only, prefixed by domain (rr_* run
+# record, gh_*, tracker::*, cc). Sourcing this file must have zero side
+# effects (CLAUDE.md), so it sets no shell options and runs no top-level
+# code; executable callers own `set -euo pipefail` and configuration.
+# Internal helpers use a leading underscore as their "domain".
+#
+# Portability notes (target: Linux/macOS/WSL2):
+#   - sha1/sha256: GNU sha*sum preferred, BSD `shasum` fallback (macOS).
+#   - timeout: GNU coreutils `timeout` preferred, `gtimeout` fallback
+#     (macOS: brew install coreutils); with neither, runs unbounded + warns.
+
+# ---------------------------------------------------------------- logging ---
+
+log() { printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*" >&2; }
+
+die() {
+  log "FATAL: $*"
+  exit 1
+}
+
+# Central DRY_RUN choke point: every side-effect helper (git push, gh
+# mutations, tracker curl) must go through here. DRY_RUN=1 logs the exact
+# command (shell-quoted, reproducible) instead of executing it.
+side_effect() {
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    log "DRY_RUN: $(printf '%q ' "$@")"
+  else
+    "$@"
+  fi
+}
+
+fixsmith_root() { # repo root; override with FIXSMITH_ROOT if cwd has moved
+  if [ -n "${FIXSMITH_ROOT:-}" ]; then
+    printf '%s' "$FIXSMITH_ROOT"
+  else
+    (cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+  fi
+}
+
+# ---------------------------------------------------------------- hashing ---
+
+_sha1() {
+  if command -v sha1sum >/dev/null 2>&1; then
+    sha1sum | awk '{print $1}'
+  else
+    shasum -a 1 | awk '{print $1}'
+  fi
+}
+
+_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  else
+    shasum -a 256 | awk '{print $1}'
+  fi
+}
+
+_timeout() { # <duration> <cmd...>
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "$@"
+  else
+    log "WARN: no timeout/gtimeout binary; running without a time limit"
+    shift
+    "$@"
+  fi
+}
+
+# fingerprint <path> <line> <body> → "path:line:sha1(normalized body)" (§6.2).
+# Body is normalized (newlines/tabs → spaces, runs collapsed, ends trimmed)
+# so cosmetic re-rendering of a finding keeps a stable identity.
+fingerprint() {
+  [ $# -eq 3 ] || die "usage: fingerprint <path> <line> <body>"
+  local norm sha
+  norm="$(printf '%s' "$3" | tr '\r\n\t' '   ' | tr -s ' ' | sed -e 's/^ //' -e 's/ $//')"
+  sha="$(printf '%s' "$norm" | _sha1)"
+  printf '%s:%s:%s\n' "$1" "$2" "$sha"
+}
+
+# digest — stdin: newline-separated fingerprints → sha256 of the sorted set.
+# Order-independent: used for the oscillation guard (SPEC §5 Phase B).
+digest() {
+  LC_ALL=C sort | _sha256
+}
+
+# ------------------------------------------------- run-record (state IO) ----
+
+# All state IO goes through these helpers (CLAUDE.md); never edit run.json
+# ad hoc. rr_init sets the global RR_FILE that the other rr_* helpers use.
+
+rr_path() { # <key> → state/<key>/run.json
+  [ $# -eq 1 ] || die "usage: rr_path <key>"
+  printf '%s/%s/run.json' "${STATE_ROOT:-$(fixsmith_root)/state}" "$1"
+}
+
+rr__file() {
+  [ -n "${RR_FILE:-}" ] || die "run-record helpers require rr_init first"
+  [ -f "$RR_FILE" ] || die "run record missing: $RR_FILE"
+  printf '%s' "$RR_FILE"
+}
+
+rr__update() { # <jq args...> — atomic in-place edit via temp file + mv
+  local file tmp
+  file="$(rr__file)"
+  tmp="$(mktemp "${file}.tmp.XXXXXX")"
+  if jq "$@" "$file" >"$tmp"; then
+    mv "$tmp" "$file"
+  else
+    rm -f "$tmp"
+    die "run-record update failed: jq $*"
+  fi
+}
+
+# rr_init <key> [incident.json] — create state/<key>/run.json (§6.3 skeleton)
+# unless it already exists (idempotent: never clobbers). With an incident.json
+# argument, the §6.0 identity fields are copied into .incident.
+rr_init() {
+  if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    die "usage: rr_init <key> [incident-json-path]"
+  fi
+  local key="$1" incident_file="${2:-}" incident
+  RR_FILE="$(rr_path "$key")"
+  mkdir -p "$(dirname "$RR_FILE")"
+  if [ -e "$RR_FILE" ]; then
+    jq -e . "$RR_FILE" >/dev/null || die "rr_init: $RR_FILE exists but is not valid JSON"
+    return 0
+  fi
+  if [ -n "$incident_file" ]; then
+    incident="$(jq -e '{source, external_id, key, url}' "$incident_file")" ||
+      die "rr_init: cannot read incident fields from $incident_file"
+  else
+    incident="$(jq -n --arg key "$key" '{source: "", external_id: "", key: $key, url: ""}')"
+  fi
+  jq -n --argjson incident "$incident" '{
+    incident: $incident,
+    status: "phase_a",
+    verdict: {},
+    ticket: {id: "", url: ""},
+    pr: {number: 0, url: ""},
+    rounds: [],
+    escalation: null,
+    report: {path: "", delivered: false},
+    budget: {usd_spent: 0, calls: 0}
+  }' >"$RR_FILE"
+}
+
+rr_get() { # <jq-path> → raw value on stdout
+  [ $# -eq 1 ] || die "usage: rr_get <jq-path>"
+  jq -r "$1" "$(rr__file)"
+}
+
+# rr_set <jq-path> <value> — value is used as JSON when it parses as JSON
+# (numbers, objects, null, quoted strings), otherwise as a plain string.
+rr_set() {
+  [ $# -eq 2 ] || die "usage: rr_set <jq-path> <value>"
+  if printf '%s' "$2" | jq -e 'true' >/dev/null 2>&1; then
+    rr__update --argjson v "$2" "$1 = \$v"
+  else
+    rr__update --arg v "$2" "$1 = \$v"
+  fi
+}
+
+rr_append_round() { # <round-json> — append one §6.3 round record
+  [ $# -eq 1 ] || die "usage: rr_append_round <round-json>"
+  printf '%s' "$1" | jq -e 'type == "object"' >/dev/null 2>&1 ||
+    die "rr_append_round: not a JSON object: $1"
+  rr__update --argjson round "$1" ".rounds += [\$round]"
+}
+
+rr_add_cost() { # <usd> — accumulate one judgment call's cost (SPEC §7)
+  [ $# -eq 1 ] || die "usage: rr_add_cost <usd>"
+  rr__update --argjson c "$1" ".budget.usd_spent += \$c | .budget.calls += 1"
+}
+
+rr_budget_exceeded() { # exit 0 iff budget.usd_spent > BUDGET_USD_PER_RUN
+  jq -e --argjson cap "${BUDGET_USD_PER_RUN:?BUDGET_USD_PER_RUN must be set}" \
+    '.budget.usd_spent > $cap' "$(rr__file)" >/dev/null
+}
+
+# --------------------------------------------------------------- gh / esc ---
+
+gh_pr_comment() { # <pr-number> <body>
+  [ $# -eq 2 ] || die "usage: gh_pr_comment <pr-number> <body>"
+  side_effect gh pr comment "$1" --body "$2"
+}
+
+# escalate <reason> — terminal, loud (SPEC §5): record reason in run.json,
+# set status=escalated, note the ticket (when a tracker adapter is loaded and
+# a ticket is bound), comment on the PR (when one exists). Exits 2 — a
+# controlled-escalation code, distinct from die's 1 (SPEC §12).
+escalate() {
+  [ $# -eq 1 ] || die "usage: escalate <reason>"
+  local reason="$1" file ticket_id pr_number
+  file="$(rr__file)"
+  log "ESCALATE: $reason"
+  rr_set '.escalation' "$(jq -n --arg reason "$reason" \
+    --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" '{reason: $reason, at: $at}')"
+  rr_set '.status' 'escalated'
+  ticket_id="$(rr_get '.ticket.id')"
+  if declare -F 'tracker::comment' >/dev/null && [ -n "$ticket_id" ]; then
+    tracker::comment "$ticket_id" "⚠ autopilot escalated: $reason (run record: $file)" ||
+      log "WARN: ticket note failed during escalation"
+  else
+    log "escalate: no tracker ticket bound; skipped ticket note"
+  fi
+  pr_number="$(rr_get '.pr.number')"
+  if [ -n "$pr_number" ] && [ "$pr_number" != "0" ] && [ "$pr_number" != "null" ]; then
+    gh_pr_comment "$pr_number" "⚠ autopilot escalated: $reason" ||
+      log "WARN: PR comment failed during escalation"
+  else
+    log "escalate: no PR yet; skipped PR comment"
+  fi
+  exit 2
+}
+
+# ------------------------------------------------------------ cc() (SPEC §7)
+
+# cc <allowed_tools> <max_turns> <prompt_file> [VAR=value ...]
+#
+# Single choke point for all judgment calls. Resolves ${UPPER_SNAKE}
+# placeholders via envsubst restricted to the explicit VAR list, runs claude
+# headless in the worktree, retries transport failures (non-zero exit or an
+# unparseable envelope) up to 3× with 30/60/90 s backoff (CC_RETRY_DELAYS
+# overrides, for tests), fails hard on .is_error without retrying, accounts
+# .total_cost_usd into the run record, escalates on a per-run budget breach,
+# validates that .result is JSON (plus the optional CC_CONTRACT_JQ hook),
+# and echoes .result. Requires rr_init to have been called.
+cc() {
+  [ $# -ge 3 ] || die "usage: cc <allowed_tools> <max_turns> <prompt_file> [VAR=value ...]"
+  local tools="$1" turns="$2" prompt_file="$3"
+  shift 3
+  [ -f "$prompt_file" ] || die "cc: prompt file not found: $prompt_file"
+  : "${WT:?cc: WT (worktree path) must be set}"
+  : "${CALL_TIMEOUT:?cc: CALL_TIMEOUT must be set}"
+  : "${BUDGET_USD_PER_CALL:?cc: BUDGET_USD_PER_CALL must be set}"
+  : "${BUDGET_USD_PER_RUN:?cc: BUDGET_USD_PER_RUN must be set}"
+  : "${MODEL:?cc: MODEL must be set}"
+
+  local kv name shellformat="" prompt
+  local -a env_pairs=()
+  for kv in "$@"; do
+    case "$kv" in
+      *=*) ;;
+      *) die "cc: expected VAR=value, got: $kv" ;;
+    esac
+    name="${kv%%=*}"
+    [[ "$name" =~ ^[A-Z][A-Z0-9_]*$ ]] || die "cc: placeholder names must be UPPER_SNAKE: $name"
+    shellformat+="\${$name} "
+    env_pairs+=("$kv")
+  done
+  if [ ${#env_pairs[@]} -gt 0 ]; then
+    prompt="$(env "${env_pairs[@]}" envsubst "$shellformat" <"$prompt_file")"
+  else
+    prompt="$(cat "$prompt_file")"
+  fi
+
+  local risk_flags_file
+  risk_flags_file="$(fixsmith_root)/config/risk-flags.md"
+  [ -f "$risk_flags_file" ] || die "cc: missing risk-flag stop list: $risk_flags_file"
+
+  local -a delays
+  read -r -a delays <<<"${CC_RETRY_DELAYS:-30 60 90}"
+  local attempt=0 max_attempts=$((${#delays[@]} + 1)) envelope="" rc=0 delay
+  while :; do
+    attempt=$((attempt + 1))
+    if envelope="$(cd "$WT" && _timeout "$CALL_TIMEOUT" claude -p "$prompt" \
+      --output-format json \
+      --allowedTools "$tools" \
+      --max-turns "$turns" \
+      --max-budget-usd "$BUDGET_USD_PER_CALL" \
+      --model "$MODEL" \
+      --append-system-prompt "$(cat "$risk_flags_file")")"; then
+      rc=0
+    else
+      rc=$?
+    fi
+    if [ "$rc" -eq 0 ] && printf '%s' "$envelope" | jq -e . >/dev/null 2>&1; then
+      break
+    fi
+    if [ "$attempt" -ge "$max_attempts" ]; then
+      die "cc: $prompt_file failed after $attempt attempts (last exit: $rc)"
+    fi
+    delay="${delays[$((attempt - 1))]}"
+    log "cc: transient failure (exit $rc) on $prompt_file — retry $attempt/${#delays[@]} in ${delay}s"
+    sleep "$delay"
+  done
+
+  # Account cost before anything else — the money is spent even on is_error.
+  local cost
+  cost="$(printf '%s' "$envelope" | jq -r '.total_cost_usd // 0')"
+  rr_add_cost "$cost"
+  if printf '%s' "$envelope" | jq -e '.is_error == true' >/dev/null; then
+    die "cc: claude returned is_error=true for $prompt_file: $(printf '%s' "$envelope" | jq -r '.result // empty' | head -c 300)"
+  fi
+  if rr_budget_exceeded; then
+    escalate "budget cap exceeded: usd_spent=$(rr_get '.budget.usd_spent') > BUDGET_USD_PER_RUN=$BUDGET_USD_PER_RUN"
+  fi
+
+  local result
+  result="$(printf '%s' "$envelope" | jq -r '.result')"
+  printf '%s' "$result" | jq -e . >/dev/null 2>&1 ||
+    die "cc: result from $prompt_file is not valid JSON: $(printf '%s' "$result" | head -c 300)"
+  if [ -n "${CC_CONTRACT_JQ:-}" ]; then
+    printf '%s' "$result" | jq -e "$CC_CONTRACT_JQ" >/dev/null ||
+      die "cc: result violates contract check ($CC_CONTRACT_JQ) for $prompt_file"
+  fi
+  printf '%s\n' "$result"
+}

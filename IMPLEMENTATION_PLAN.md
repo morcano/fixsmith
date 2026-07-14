@@ -18,17 +18,17 @@ Do not start the next phase in the same session.
 
 ## Phase 1 — lib.sh core
 
-- [ ] `cc()` wrapper per SPEC §7: envsubst prompt resolution, timeout, 3× retry with
+- [x] `cc()` wrapper per SPEC §7: envsubst prompt resolution, timeout, 3× retry with
       30/60/90 s backoff on transport errors, envelope parsing (`.is_error` → hard fail,
       `.result` echoed), `jq -e` contract validation hook
-- [ ] Budget accounting: accumulate `.total_cost_usd` into run.json; abort when
+- [x] Budget accounting: accumulate `.total_cost_usd` into run.json; abort when
       `budget.usd_spent > BUDGET_USD_PER_RUN`
-- [ ] Run-record helpers: `rr_init`, `rr_get <jq-path>`, `rr_set <jq-path> <value>`,
+- [x] Run-record helpers: `rr_init`, `rr_get <jq-path>`, `rr_set <jq-path> <value>`,
       `rr_append_round` (atomic write via temp file + mv)
-- [ ] `fingerprint()` = `path:line:sha1(normalized body)`; `digest()` = sha256 of sorted fingerprints
-- [ ] `log`/`die`/`escalate` helpers (escalate: ticket note + PR comment + status, DRY_RUN-aware)
+- [x] `fingerprint()` = `path:line:sha1(normalized body)`; `digest()` = sha256 of sorted fingerprints
+- [x] `log`/`die`/`escalate` helpers (escalate: ticket note + PR comment + status, DRY_RUN-aware)
 - [x] Fake `claude`/`gh`/`curl` shims in `test/bin/` + fixtures
-- [ ] bats: retry path, is_error path, budget abort, rr_* round-trip, fingerprint stability
+- [x] bats: retry path, is_error path, budget abort, rr_* round-trip, fingerprint stability
 
 **Accept:** `bats test/` green including all of the above; `source bin/lib.sh` has no side effects.
 
