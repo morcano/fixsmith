@@ -12,6 +12,11 @@
 #   GET {api}/organizations/{org}/issues/{issue_id}/events/{event_id}/
 #       (event_id accepts "latest"; stacktrace frames use camelCase keys:
 #        function, filename, absPath, lineNo, colNo)
+# List mode (`--list`, for `pipeline.sh scan`), verified 2026-07-15:
+#   GET {api}/projects/{org}/{project}/issues/?query=&limit=&sort=date
+#       (limit max 100; response items carry shortId; docs mark this endpoint
+#        deprecated in favor of the org-scoped one, which filters by numeric
+#        project id — the slug-based endpoint matches our config, see SPEC §12)
 # Auth: "Authorization: Bearer $SENTRY_AUTH_TOKEN" (scope event:read).
 set -euo pipefail
 
@@ -25,8 +30,26 @@ sentry_get() { # <path> — authenticated GET; curl -f makes HTTP errors fatal
   curl -sS -f -H "Authorization: Bearer $SENTRY_AUTH_TOKEN" "$API_BASE$1"
 }
 
+sentry_list() { # <query> <limit> → JSON array of short IDs, newest first
+  : "${SENTRY_PROJECT:?sentry adapter: SENTRY_PROJECT must be set for --list}"
+  local query="$1" limit="$2" enc resp
+  [[ "$limit" =~ ^[0-9]+$ ]] || die "sentry adapter: --list limit must be a number, got: $limit"
+  enc="$(jq -rn --arg q "$query" '$q | @uri')"
+  resp="$(sentry_get "/projects/$SENTRY_ORG/$SENTRY_PROJECT/issues/?query=$enc&limit=$limit&sort=date")" ||
+    die "sentry adapter: issue list failed for query '$query'"
+  # cap client-side too — never trust the server to honor limit
+  printf '%s' "$resp" | jq --argjson n "$limit" '[.[] | .shortId] | .[0:$n]'
+}
+
 main() {
-  [ $# -eq 1 ] || die "usage: adapters/source/sentry.sh <short-id | issue-id | issue-url>"
+  if [ "${1:-}" = "--list" ]; then
+    shift
+    : "${SENTRY_AUTH_TOKEN:?sentry adapter: SENTRY_AUTH_TOKEN must be set}"
+    : "${SENTRY_ORG:?sentry adapter: SENTRY_ORG must be set}"
+    sentry_list "${1:-is:unresolved}" "${2:-5}"
+    return 0
+  fi
+  [ $# -eq 1 ] || die "usage: adapters/source/sentry.sh <short-id | issue-id | issue-url> | --list [query] [limit]"
   : "${SENTRY_AUTH_TOKEN:?sentry adapter: SENTRY_AUTH_TOKEN must be set}"
   : "${SENTRY_ORG:?sentry adapter: SENTRY_ORG must be set}"
   local ref="$1" issue_id resolved issue event sid key
