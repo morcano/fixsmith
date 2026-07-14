@@ -9,9 +9,12 @@ source "$BIN_DIR/lib.sh"
 usage() {
   cat >&2 <<'EOF'
 usage: pipeline.sh <run | phase-a | phase-b | report | status> <ref> [--source sentry|clickup]
+       pipeline.sh scan [--source sentry]
 
 <ref> is a Sentry short ID (PROJ-123) or a ClickUp task URL/ID; the source is
 auto-detected by shape (--source overrides, e.g. for ClickUp custom task IDs).
+scan discovers incidents itself (SCAN_QUERY, capped by SCAN_MAX_PER_SWEEP)
+and runs phase-a for each.
 EOF
   exit 64
 }
@@ -452,6 +455,61 @@ cmd_phase_b() { # <key> — SPEC §5 Phase B: resumable, bounded wait/triage/fix
   escalate "max rounds ($MAX_ROUNDS) reached on PR #$pr_number"
 }
 
+# scan_report_pending — list runs waiting on review so a scheduler (cron,
+# a Claude Code /loop) knows which phase-b invocations to make next.
+scan_report_pending() {
+  local state_root f status eid
+  state_root="${STATE_ROOT:-$(fixsmith_root)/state}"
+  for f in "$state_root"/*/run.json; do
+    [ -f "$f" ] || continue
+    status="$(jq -r '.status' "$f")"
+    case "$status" in
+      awaiting_review | resolving)
+        eid="$(jq -r '.incident.external_id' "$f")"
+        log "scan: pending review → ./bin/pipeline.sh phase-b $eid"
+        ;;
+    esac
+  done
+}
+
+# cmd_scan [source] — v1.1 discovery sweep (SPEC §5): list matching incidents
+# via the source adapter, run phase-a per ref in a CHILD process (phase-a
+# legitimately exits on idempotent skips and escalations). Escalations are
+# controlled outcomes and do not fail the sweep; hard failures are logged,
+# the sweep continues, and the sweep exits 1 at the end (SPEC §12).
+cmd_scan() {
+  local src="${1:-sentry}"
+  [ "$src" = "sentry" ] || die "scan: only sentry is supported in v1.1 (got: $src)"
+  require_env SENTRY_ORG SENTRY_PROJECT SENTRY_AUTH_TOKEN
+  local query="${SCAN_QUERY:-is:unresolved}" cap="${SCAN_MAX_PER_SWEEP:-5}" refs_json
+  refs_json="$("$(fixsmith_root)/adapters/source/sentry.sh" --list "$query" "$cap")" ||
+    die "scan: listing issues failed"
+  local -a refs
+  mapfile -t refs < <(printf '%s' "$refs_json" | jq -r '.[]')
+  if [ "${#refs[@]}" -eq 0 ]; then
+    log "scan: no issues matched query '$query' — nothing to do"
+    return 0
+  fi
+  log "scan: ${#refs[@]} issue(s) matched '$query' (cap: $cap)"
+  local ref rc ok=0 escalated=0 failed=0
+  for ref in "${refs[@]}"; do
+    log "scan: processing $ref"
+    rc=0
+    "$BIN_DIR/pipeline.sh" phase-a "$ref" || rc=$?
+    case "$rc" in
+      0) ok=$((ok + 1)) ;;
+      2) escalated=$((escalated + 1)) ;;
+      *)
+        failed=$((failed + 1))
+        log "WARN: scan: phase-a failed for $ref (exit $rc) — continuing with the next issue"
+        ;;
+    esac
+  done
+  log "scan: sweep complete — ok: $ok, escalated: $escalated, failed: $failed"
+  scan_report_pending
+  [ "$failed" -eq 0 ] || exit 1
+}
+
 html_escape() { # stdin → stdout with & < > " escaped for HTML contexts
   sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
 }
@@ -615,6 +673,11 @@ main() {
         ;;
     esac
   done
+  if [ "$cmd" = "scan" ]; then
+    [ -z "$ref" ] || die "scan takes no <ref> — it discovers incidents itself (SCAN_QUERY filters)"
+    cmd_scan "${source_override:-sentry}"
+    return 0
+  fi
   [ -n "$ref" ] || usage
 
   local src external_id key

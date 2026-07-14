@@ -121,3 +121,19 @@ simulated oscillation ends `escalated` with a PR comment logged.
 
 **Accept:** a newcomer on a clean machine reaches a successful DRY_RUN demo from
 README alone.
+
+## Phase 7 — Scan mode (v1.1, added by explicit spec amendment)
+
+- [x] `adapters/source/sentry.sh --list [query] [limit]` → JSON array of short IDs
+      (project issues endpoint verified against current docs 2026-07-15; client-side
+      cap on top of the request limit)
+- [x] `pipeline.sh scan`: bounded phase-a sweep — child-process isolation per ref,
+      outcome accounting (ok/escalated/failed), pending phase-b listing for
+      schedulers; exit 1 only on hard failures
+- [x] Config: `SCAN_QUERY` (default `is:unresolved`), `SCAN_MAX_PER_SWEEP` (default 5)
+- [x] SPEC amendments: §5 subcommand, §9 config, §11 non-goal lifted, §12 decisions
+- [x] bats: sweep + idempotent skip, cap, query encoding, escalation continues,
+      hard failure continues + exit 1, empty sweep, ref/source rejection
+
+**Accept:** `DRY_RUN=1 ./bin/pipeline.sh scan` against fixtures processes new
+issues, skips handled ones, and survives per-issue failures.

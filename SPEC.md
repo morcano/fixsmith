@@ -114,6 +114,9 @@ sentry-autopilot/
 ./bin/pipeline.sh phase-b <ref>   # resumable: wait/triage/fix loop
 ./bin/pipeline.sh report  <ref>   # render + deliver report
 ./bin/pipeline.sh status  <ref>   # print run.json summary
+./bin/pipeline.sh scan            # v1.1: list matching Sentry issues
+                                  # (SCAN_QUERY, capped by SCAN_MAX_PER_SWEEP)
+                                  # → phase-a each; prints pending phase-b refs
 ```
 
 `<ref>` is a Sentry short ID (`PROJ-123`) or a ClickUp task URL/ID; the source is
@@ -355,6 +358,7 @@ PROFILE=profiles/generic.env
 BASE_BRANCH=main  BRANCH_PREFIX=fix/  PR_TITLE_PREFIX=
 VERIFY_CMD=                 # optional second-opinion hook (local reviewer CLI)
 CONF_THRESHOLD=0.8  MAX_ROUNDS=3
+SCAN_QUERY="is:unresolved"  SCAN_MAX_PER_SWEEP=5   # pipeline.sh scan (v1.1)
 REVIEW_TIMEOUT_MIN=30  POLL_INTERVAL_SEC=60  CALL_TIMEOUT=15m
 BUDGET_USD_PER_CALL=0.50  BUDGET_USD_PER_RUN=3.00  MODEL=sonnet
 PROTECTED_PATHS="app/Billing/** database/migrations/** app/Auth/**"
@@ -370,8 +374,8 @@ above and prints fix hints.
 
 ## 11. Non-goals (v1)
 
-Auto-merge (never, any version). Issue discovery/scan mode (`scan` subcommand — v1.1;
-v1 takes an explicit short ID). Parallel issue processing (worktrees make it cheap
+Auto-merge (never, any version). ~~Issue discovery/scan mode~~ (shipped as the
+v1.1 `scan` subcommand, §5). Parallel issue processing (worktrees make it cheap
 later; out of scope now). Multi-repo orchestration. Fixing anything that touches risk
 flags. MCP integrations (v1.1, optional). Incident sources beyond Sentry and ClickUp
 (e.g. GitHub issues as input — v1.1).
@@ -434,3 +438,15 @@ Append entries here instead of silently deviating from the spec. Format:
   fix_summary, review_summary). All other report content is substituted
   deterministically by bash from run.json, keeping the judgment surface (and
   the golden-file test) small.
+- [2026-07-15] v1.1 `scan` added by explicit amendment (previously a §11
+  non-goal). Decisions: (a) it uses the project-scoped issues endpoint
+  (`GET /projects/{org}/{project}/issues/`) although docs mark it deprecated —
+  the org-scoped replacement filters by numeric project id while our config
+  carries slugs; revisit if Sentry removes it. (b) Each ref runs phase-a in a
+  child process because phase-a exits on idempotent skips/escalations.
+  (c) Escalations are controlled outcomes and never fail a sweep; hard
+  failures continue the sweep but the sweep exits 1. (d) Phase B is
+  deliberately NOT swept: `wait_for_coderabbit` blocks up to
+  REVIEW_TIMEOUT_MIN and escalates quiet PRs, so sweeping it would
+  mass-escalate slow reviews — scan prints pending phase-b refs instead and
+  leaves the timing to the scheduler.
