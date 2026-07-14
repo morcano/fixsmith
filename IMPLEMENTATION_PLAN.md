@@ -27,7 +27,7 @@ Do not start the next phase in the same session.
       `rr_append_round` (atomic write via temp file + mv)
 - [ ] `fingerprint()` = `path:line:sha1(normalized body)`; `digest()` = sha256 of sorted fingerprints
 - [ ] `log`/`die`/`escalate` helpers (escalate: ticket note + PR comment + status, DRY_RUN-aware)
-- [ ] Fake `claude`/`gh`/`curl` shims in `test/bin/` + fixtures
+- [x] Fake `claude`/`gh`/`curl` shims in `test/bin/` + fixtures
 - [ ] bats: retry path, is_error path, budget abort, rr_* round-trip, fingerprint stability
 
 **Accept:** `bats test/` green including all of the above; `source bin/lib.sh` has no side effects.

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Fake `claude` for bats tests (test/bin is prepended to PATH). Env-driven:
+#   FAKE_CLAUDE_ENVELOPE    envelope JSON file to print on success (required)
+#   FAKE_CLAUDE_COUNT_FILE  file tracking the invocation count (optional)
+#   FAKE_CLAUDE_FAIL_TIMES  exit 1 for the first N invocations (optional)
+#   FAKE_CLAUDE_ARGS_LOG    append argv (one arg per line, --- between calls)
+set -euo pipefail
+
+if [ -n "${FAKE_CLAUDE_ARGS_LOG:-}" ]; then
+  {
+    printf '%s\n' "$@"
+    printf -- '---\n'
+  } >>"$FAKE_CLAUDE_ARGS_LOG"
+fi
+
+n=1
+if [ -n "${FAKE_CLAUDE_COUNT_FILE:-}" ]; then
+  if [ -f "$FAKE_CLAUDE_COUNT_FILE" ]; then
+    n=$(($(cat "$FAKE_CLAUDE_COUNT_FILE") + 1))
+  fi
+  printf '%s' "$n" >"$FAKE_CLAUDE_COUNT_FILE"
+fi
+
+if [ "$n" -le "${FAKE_CLAUDE_FAIL_TIMES:-0}" ]; then
+  echo "fake-claude: simulated transport failure (invocation $n)" >&2
+  exit 1
+fi
+
+cat "${FAKE_CLAUDE_ENVELOPE:?FAKE_CLAUDE_ENVELOPE must be set}"

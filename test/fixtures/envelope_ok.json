@@ -1,0 +1,10 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 1200,
+  "num_turns": 3,
+  "result": "{\"ok\": true, \"n\": 1}",
+  "total_cost_usd": 0.05,
+  "session_id": "fake-session"
+}

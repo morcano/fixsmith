@@ -1,0 +1,10 @@
+{
+  "type": "result",
+  "subtype": "error_during_execution",
+  "is_error": true,
+  "duration_ms": 800,
+  "num_turns": 1,
+  "result": "Execution failed before producing a verdict",
+  "total_cost_usd": 0.01,
+  "session_id": "fake-session"
+}

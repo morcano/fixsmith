@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Fake `curl` for bats tests. Env-driven:
+#   FAKE_CURL_LOG     append "curl <argv>" per invocation (optional)
+#   FAKE_CURL_STDOUT  file to print as the response body (optional)
+#   FAKE_CURL_EXIT    exit code (default 0)
+set -euo pipefail
+
+if [ -n "${FAKE_CURL_LOG:-}" ]; then
+  printf 'curl %s\n' "$*" >>"$FAKE_CURL_LOG"
+fi
+if [ -n "${FAKE_CURL_STDOUT:-}" ]; then
+  cat "$FAKE_CURL_STDOUT"
+fi
+exit "${FAKE_CURL_EXIT:-0}"

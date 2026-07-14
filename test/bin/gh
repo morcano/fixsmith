@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Fake `gh` for bats tests. Env-driven:
+#   FAKE_GH_LOG     append "gh <argv>" per invocation (optional)
+#   FAKE_GH_STDOUT  file to print as the response (optional)
+#   FAKE_GH_EXIT    exit code (default 0)
+set -euo pipefail
+
+if [ -n "${FAKE_GH_LOG:-}" ]; then
+  printf 'gh %s\n' "$*" >>"$FAKE_GH_LOG"
+fi
+if [ -n "${FAKE_GH_STDOUT:-}" ]; then
+  cat "$FAKE_GH_STDOUT"
+fi
+exit "${FAKE_GH_EXIT:-0}"
