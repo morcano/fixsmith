@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to fixsmith are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[SemVer](https://semver.org/).
+
+## [0.1.0] — 2026-07-15
+
+First working end-to-end alpha: incident in, reviewed draft PR + HTML report
+out — fully exercisable offline via `DRY_RUN=1` and bundled fixtures.
+
+### Added
+
+- **Pipeline** (`bin/pipeline.sh`): `run | phase-a | phase-b | report |
+  status` with ref auto-detection (Sentry short ID / ClickUp URL-ID,
+  `--source` override) and a global idempotency key per incident.
+- **Phase A**: four-way idempotency gate (run record, branch, open PR,
+  tagged ticket), isolated git worktree per run, read-only investigation to
+  a §6.1 verdict, deterministic `jq -e` gate, ticket bind-or-create,
+  edit-only fix step with lint/test checks and an optional `VERIFY_CMD`
+  corrective pass, bash-owned commit/push, draft PR, explicit
+  `@coderabbitai review` request.
+- **Phase B**: resumable bounded review loop — CodeRabbit polling with
+  newer-than-last-push filtering and a one-shot bot-skip re-trigger;
+  findings merged from REST inline comments, GraphQL unresolved threads and
+  the summary comment; triage into §6.2 lanes; guards for oscillation,
+  no-op fixes, failing checks, `MAX_ROUNDS`, and the per-run budget cap;
+  idempotent ack replies; `@coderabbitai resolve` only on clean exit.
+- **Report**: §6.4 narrative contract, deterministic bash rendering of a
+  standalone HTML report (golden-file tested), delivery via ticket
+  attachment + PR comment, terminal `done` state.
+- **Adapters**: Sentry and ClickUp incident sources (endpoint paths verified
+  against current API docs; ClickUp tickets are enriched from embedded
+  Sentry links best-effort); ClickUp, GitHub-stub and log-only trackers
+  behind a validated `tracker::*` interface.
+- **Safety**: per-call `--allowedTools`/turn/budget limits (SPEC §8),
+  per-run budget cap, `DRY_RUN=1` logging of every side effect, risk-flag
+  stop list injected into all judgment calls, loud terminal escalations
+  (exit code 2), and an optional `PreToolUse` deny-hook for
+  `PROTECTED_PATHS` installable into the target repo
+  (`./install.sh --hooks`).
+- **Tooling & docs**: dependency doctor (`./install.sh`), zero-config
+  demo (`examples/demo.sh`), 94-test bats suite with fake `claude`/`gh`/
+  `curl` shims, shellcheck/shfmt/bats CI, full README, CONTRIBUTING, issue
+  templates.

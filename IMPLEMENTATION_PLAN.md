@@ -110,13 +110,14 @@ simulated oscillation ends `escalated` with a PR comment logged.
 
 ## Phase 6 — Hardening & OSS polish
 
-- [ ] README full: quickstart (5 steps), safety model summary (from SPEC §8), FAQ
+- [x] README full: quickstart (5 steps), safety model summary (from SPEC §8), FAQ
       (WSL2, gh auth, why REST-not-MCP, CodeRabbit bot-skip), demo GIF/asciinema
-- [ ] `templates/settings.hooks.json` PreToolUse deny-hook for `PROTECTED_PATHS` +
+      (shipped as examples/demo.sh + README transcript; asciinema cast still TODO)
+- [x] `templates/settings.hooks.json` PreToolUse deny-hook for `PROTECTED_PATHS` +
       install.sh flag to copy it into the target repo
-- [ ] CONTRIBUTING.md (contracts-are-law rule, test requirements), issue templates
-- [ ] End-to-end dry-run walkthrough script `examples/demo.sh`
-- [ ] Version tag v0.1.0, CHANGELOG
+- [x] CONTRIBUTING.md (contracts-are-law rule, test requirements), issue templates
+- [x] End-to-end dry-run walkthrough script `examples/demo.sh`
+- [x] Version tag v0.1.0, CHANGELOG
 
 **Accept:** a newcomer on a clean machine reaches a successful DRY_RUN demo from
 README alone.
