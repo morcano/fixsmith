@@ -42,9 +42,9 @@ Do not start the next phase in the same session.
 - [x] `adapters/source/clickup.sh` → incident.json (task + description + comments;
       extract embedded Sentry links and enrich via the sentry adapter). Verify current
       ClickUp API paths the same way
-- [ ] Tracker adapter interface: `tracker::create_ticket`, `tracker::update_ticket`,
+- [x] Tracker adapter interface: `tracker::create_ticket`, `tracker::update_ticket`,
       `tracker::comment`, `tracker::attach_file`, `tracker::find_by_tag <KEY>`
-- [ ] `adapters/tracker/none.sh` (log-only) and `adapters/tracker/clickup.sh` (curl,
+- [x] `adapters/tracker/none.sh` (log-only) and `adapters/tracker/clickup.sh` (curl,
       token header); `github_issues.sh` may stay a stub
 - [ ] bats with curl fixtures: both sources happy path, 404, Sentry-link enrichment,
       ref auto-detection table, adapter dispatch by `$TRACKER`
