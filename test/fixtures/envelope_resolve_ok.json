@@ -1,0 +1,10 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 5100,
+  "num_turns": 9,
+  "result": "{\"changed\": true, \"notes\": \"Added a null guard before reading total in app.txt.\"}",
+  "total_cost_usd": 0.05,
+  "session_id": "fake-session"
+}

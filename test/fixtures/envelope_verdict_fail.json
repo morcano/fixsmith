@@ -1,0 +1,10 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 3900,
+  "num_turns": 6,
+  "result": "{\"incident_key\": \"sentry-shop-4f2\", \"root_cause\": \"Total is computed in the billing pipeline; the crash originates in invoice rounding.\", \"confidence\": 0.4, \"auto_fixable\": true, \"files\": [\"app/Billing/Invoice.php\"], \"risk_flags\": [\"payments\"], \"fix_plan\": \"Needs a human: billing rounding rules are risk-flagged.\"}",
+  "total_cost_usd": 0.04,
+  "session_id": "fake-session"
+}

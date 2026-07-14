@@ -54,24 +54,24 @@ clickup ref against fixture incident.json files.
 
 ## Phase 3 — Phase A
 
-- [ ] Subcommand routing in `pipeline.sh` (`run`, `phase-a`, `phase-b`, `report`, `status`)
-- [ ] Idempotency gate per SPEC §5 Phase A step 1 (run.json status, branch, open PR,
+- [x] Subcommand routing in `pipeline.sh` (`run`, `phase-a`, `phase-b`, `report`, `status`)
+- [x] Idempotency gate per SPEC §5 Phase A step 1 (run.json status, branch, open PR,
       ticket tag — all keyed by `<KEY>`)
-- [ ] Worktree create/cleanup helpers (`${BRANCH_PREFIX}<KEY>` from `origin/${BASE_BRANCH}`)
-- [ ] `prompts/investigate.md` (verdict contract §6.1; input: incident.json path; must
+- [x] Worktree create/cleanup helpers (`${BRANCH_PREFIX}<KEY>` from `origin/${BASE_BRANCH}`)
+- [x] `prompts/investigate.md` (verdict contract §6.1; input: incident.json path; must
       handle both trace-rich and prose-only inputs, incl. `insufficient_info` path) +
       `config/risk-flags.md`
-- [ ] Deterministic gate (`jq -e` per SPEC §5 step 5); fail branch → ticket + `escalated`
-- [ ] Ensure-ticket step (bind when `incident.source == TRACKER`, else create); verdict
+- [x] Deterministic gate (`jq -e` per SPEC §5 step 5); fail branch → ticket + `escalated`
+- [x] Ensure-ticket step (bind when `incident.source == TRACKER`, else create); verdict
       + fix plan posted to the ticket either way
-- [ ] `prompts/resolve_finding.md` (edit-only); then `$LINT_CMD` + `$TEST_CMD`; fail → escalate
-- [ ] Optional `VERIFY_CMD` hook: run after checks; on failure, one corrective resolve
+- [x] `prompts/resolve_finding.md` (edit-only); then `$LINT_CMD` + `$TEST_CMD`; fail → escalate
+- [x] Optional `VERIFY_CMD` hook: run after checks; on failure, one corrective resolve
       pass + re-run checks; second failure → escalate
-- [ ] bash commit (conventional message with `<KEY>`), push, `gh pr create --draft`
+- [x] bash commit (conventional message with `<KEY>`), push, `gh pr create --draft`
       (base `${BASE_BRANCH}`, title `${PR_TITLE_PREFIX}…`; body: what broke / what was
       done / incident + ticket links), save PR to run.json
-- [ ] Post `@coderabbitai review`; status → `awaiting_review`
-- [ ] bats: idempotent re-run exits 0; gate fail path; lint-fail escalation; DRY_RUN e2e
+- [x] Post `@coderabbitai review`; status → `awaiting_review`
+- [x] bats: idempotent re-run exits 0; gate fail path; lint-fail escalation; DRY_RUN e2e
       to `awaiting_review`
 
 **Accept:** `DRY_RUN=1 ./bin/pipeline.sh phase-a <ref>` produces a complete run.json

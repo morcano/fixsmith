@@ -26,3 +26,22 @@ fixsmith_test_setup() {
 fixsmith_test_teardown() {
   rm -rf "$TEST_TMP"
 }
+
+# fixsmith_make_target_repo — seed → bare origin → project clone, so that
+# origin/main exists in the project (worktrees branch off it). Exports
+# PROJECT_PATH and BASE_BRANCH.
+fixsmith_make_target_repo() {
+  local seed="$TEST_TMP/seed" origin="$TEST_TMP/origin.git" proj="$TEST_TMP/project"
+  git init -q "$seed"
+  (
+    cd "$seed" &&
+      git config user.email test@example.com && git config user.name "Test" &&
+      echo 'app v1' >app.txt && git add app.txt && git commit -q -m 'init' &&
+      git branch -q -M main
+  )
+  git clone -q --bare "$seed" "$origin"
+  git clone -q "$origin" "$proj" 2>/dev/null
+  (cd "$proj" && git config user.email test@example.com && git config user.name "Test")
+  export PROJECT_PATH="$proj"
+  export BASE_BRANCH=main
+}

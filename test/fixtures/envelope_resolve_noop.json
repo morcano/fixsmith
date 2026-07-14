@@ -1,0 +1,10 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 2100,
+  "num_turns": 3,
+  "result": "{\"changed\": false, \"notes\": \"The described fix is already present; nothing to change.\"}",
+  "total_cost_usd": 0.02,
+  "session_id": "fake-session"
+}

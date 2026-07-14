@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Fake `claude` for bats tests (test/bin is prepended to PATH). Env-driven:
-#   FAKE_CLAUDE_ENVELOPE    envelope JSON file to print on success (required)
+#   FAKE_CLAUDE_ENVELOPE    envelope JSON file to print on success
+#   FAKE_CLAUDE_MAP         file of `<prompt-substring>|<envelope-file>[|<script>]`
+#                           lines matched against the argument following -p;
+#                           first match wins. The optional script runs (bash)
+#                           in the invocation cwd first — it simulates the
+#                           model editing files in the worktree.
 #   FAKE_CLAUDE_COUNT_FILE  file tracking the invocation count (optional)
 #   FAKE_CLAUDE_FAIL_TIMES  exit 1 for the first N invocations (optional)
 #   FAKE_CLAUDE_ARGS_LOG    append argv (one arg per line, --- between calls)
@@ -23,6 +28,33 @@ fi
 
 if [ "$n" -le "${FAKE_CLAUDE_FAIL_TIMES:-0}" ]; then
   echo "fake-claude: simulated transport failure (invocation $n)" >&2
+  exit 1
+fi
+
+prompt=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-p" ]; then
+    prompt="$arg"
+    break
+  fi
+  prev="$arg"
+done
+
+if [ -n "${FAKE_CLAUDE_MAP:-}" ] && [ -f "$FAKE_CLAUDE_MAP" ] && [ -n "$prompt" ]; then
+  while IFS='|' read -r pattern envelope script; do
+    [ -n "$pattern" ] || continue
+    case "$prompt" in
+      *"$pattern"*)
+        if [ -n "$script" ]; then
+          bash "$script"
+        fi
+        cat "$envelope"
+        exit 0
+        ;;
+    esac
+  done <"$FAKE_CLAUDE_MAP"
+  echo "fake-claude: no FAKE_CLAUDE_MAP entry matches the prompt" >&2
   exit 1
 fi
 
