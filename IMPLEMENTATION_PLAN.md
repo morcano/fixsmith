@@ -10,7 +10,7 @@ Do not start the next phase in the same session.
 - [x] `.gitignore`: `state/`, `.env`, `*.log`
 - [x] `.env.example` per SPEC §9; `profiles/generic.env` and `profiles/laravel.env`
       (`TEST_CMD`, `LINT_CMD`)
-- [ ] `LICENSE` (MIT), `README.md` stub: what/why, status badge "pre-alpha", link to SPEC
+- [x] `LICENSE` (MIT), `README.md` stub: what/why, status badge "pre-alpha", link to SPEC
 - [ ] CI (GitHub Actions): shellcheck + shfmt check + `bats test/` (empty suite passes)
 - [ ] `install.sh` doctor: verify bash≥4, git, jq, curl, gh auth, envsubst, claude; print fix hints
 
