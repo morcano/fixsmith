@@ -1,13 +1,44 @@
 #!/usr/bin/env bash
 # Fake `curl` for bats tests. Env-driven:
 #   FAKE_CURL_LOG     append "curl <argv>" per invocation (optional)
-#   FAKE_CURL_STDOUT  file to print as the response body (optional)
-#   FAKE_CURL_EXIT    exit code (default 0)
+#   FAKE_CURL_MAP     file of `<url-substring>|<response-file>|<exit-code>`
+#                     lines; the first line whose substring matches the URL
+#                     argument wins (empty response-file → no body). A set
+#                     map with no matching line is a loud failure (exit 7).
+#   FAKE_CURL_STDOUT  fallback response body file (optional)
+#   FAKE_CURL_EXIT    fallback exit code (default 0)
 set -euo pipefail
 
 if [ -n "${FAKE_CURL_LOG:-}" ]; then
   printf 'curl %s\n' "$*" >>"$FAKE_CURL_LOG"
 fi
+
+url=""
+for arg in "$@"; do
+  case "$arg" in
+    http://* | https://*)
+      url="$arg"
+      break
+      ;;
+  esac
+done
+
+if [ -n "${FAKE_CURL_MAP:-}" ] && [ -f "$FAKE_CURL_MAP" ] && [ -n "$url" ]; then
+  while IFS='|' read -r pattern file code; do
+    [ -n "$pattern" ] || continue
+    case "$url" in
+      *"$pattern"*)
+        if [ -n "$file" ]; then
+          cat "$file"
+        fi
+        exit "${code:-0}"
+        ;;
+    esac
+  done <"$FAKE_CURL_MAP"
+  echo "fake-curl: no FAKE_CURL_MAP entry matches: $url" >&2
+  exit 7
+fi
+
 if [ -n "${FAKE_CURL_STDOUT:-}" ]; then
   cat "$FAKE_CURL_STDOUT"
 fi
