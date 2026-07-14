@@ -1,0 +1,16 @@
+[
+  {
+    "id": "1234501",
+    "shortId": "SHOP-4F2",
+    "title": "TypeError: Cannot read properties of undefined (reading 'total')",
+    "status": "unresolved",
+    "permalink": "https://acme.sentry.io/issues/1234501/"
+  },
+  {
+    "id": "1234777",
+    "shortId": "SHOP-9AA",
+    "title": "Second unresolved issue",
+    "status": "unresolved",
+    "permalink": "https://acme.sentry.io/issues/1234777/"
+  }
+]
