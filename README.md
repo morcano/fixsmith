@@ -286,11 +286,13 @@ examples/demo.sh       zero-config DRY_RUN walkthrough
 test/                  bats suite + fake claude/gh/curl shims + fixtures
 ```
 
-## Roadmap (v1.1 candidates, SPEC §11)
+## Roadmap
 
-Issue discovery/scan mode · parallel issue processing · GitHub issues as an
-incident source · optional MCP integrations (Sentry Seer) · GitHub Issues
-tracker adapter. Auto-merge is a non-goal in every version.
+Shipped since v0.1.0: issue discovery (`pipeline.sh scan`). Still ahead:
+parallel issue processing · GitHub issues as an incident source · optional
+MCP integrations (Sentry Seer) · a real GitHub Issues tracker adapter ·
+webhook-driven phase B (instead of polling) · ClickUp custom task IDs.
+Non-goals live in [SPEC §11](SPEC.md); auto-merge is one in every version.
 
 ## License
 
