@@ -1,14 +1,12 @@
 # Contributing to fixsmith
 
 Thanks for helping! This project is small but opinionated — most review
-friction disappears if you internalize three documents first:
+friction disappears if you internalize two documents first:
 
 1. **[SPEC.md](SPEC.md)** — the source of truth. When code and spec disagree,
    the spec wins or must be explicitly amended.
 2. **[CLAUDE.md](CLAUDE.md)** — engineering conventions (bash style, prompts,
    testing).
-3. **[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)** — phased history of
-   how the code got here.
 
 ## The two rules that are never waived
 

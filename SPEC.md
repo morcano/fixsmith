@@ -100,7 +100,7 @@ sentry-autopilot/
 ├── test/                      # bats tests + test/bin/ PATH shims (fake claude/gh/curl)
 ├── .env.example
 ├── install.sh                 # dependency doctor + optional hooks install
-├── SPEC.md  CLAUDE.md  IMPLEMENTATION_PLAN.md  PROMPT_kickoff.md
+├── SPEC.md  CLAUDE.md  README.md  CONTRIBUTING.md  CHANGELOG.md
 └── LICENSE                    # MIT
 ```
 

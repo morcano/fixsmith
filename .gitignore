@@ -2,3 +2,7 @@ state/
 .env
 *.log
 .idea/
+
+# internal planning docs — kept locally, not published
+IMPLEMENTATION_PLAN.md
+PROMPT_kickoff.md

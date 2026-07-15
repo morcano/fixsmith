@@ -62,5 +62,4 @@ the `jq` validation in `lib.sh`, and the bats fixtures.
 ## Workflow
 
 - Conventional commits (`feat:`, `fix:`, `test:`, `docs:`); small, phase-scoped commits.
-- Tick checkboxes in `IMPLEMENTATION_PLAN.md` as part of the change, not afterwards.
-- After each phase: `shellcheck bin/* adapters/**/*.sh` and `bats test/` must be green.
+- After each change set: `shellcheck bin/* adapters/**/*.sh` and `bats test/` must be green.
