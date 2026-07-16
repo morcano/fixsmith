@@ -12,7 +12,49 @@
 
 # ---------------------------------------------------------------- logging ---
 
-log() { printf '[%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*" >&2; }
+# Colour is opt-out and decided once, on first use rather than at source time
+# (this file must stay side-effect-free on source). Disabled unless stderr is a
+# terminal, so redirecting a sweep to a file or a cron log stays plain text and
+# greppable. Honours the NO_COLOR convention (https://no-color.org) and TERM=dumb;
+# FIXSMITH_COLOR=1 forces it on (for a pager/CI that lies about being a tty), 0 off.
+_log_color_enabled() {
+  if [ -z "${_LOG_COLOR:-}" ]; then
+    case "${FIXSMITH_COLOR:-}" in
+      1) _LOG_COLOR=1 ;;
+      0) _LOG_COLOR=0 ;;
+      *)
+        if [ -z "${NO_COLOR:-}" ] && [ -t 2 ] && [ "${TERM:-dumb}" != "dumb" ]; then
+          _LOG_COLOR=1
+        else
+          _LOG_COLOR=0
+        fi
+        ;;
+    esac
+  fi
+  [ "$_LOG_COLOR" = "1" ]
+}
+
+# Severity is already carried by the message prefix (die/escalate/WARN callers
+# established that vocabulary), so log() reads it rather than making every call
+# site pass a level. Unprefixed lines stay uncoloured — routine progress should
+# not compete with a real warning for attention.
+log() {
+  local ts msg sgr="" dim="" off=""
+  ts="$(date '+%Y-%m-%dT%H:%M:%S')"
+  msg="$*"
+  if _log_color_enabled; then
+    off=$'\033[0m'
+    dim=$'\033[2m'
+    case "$msg" in
+      "FATAL: "*) sgr=$'\033[1;31m' ;;    # bold red — the run is over
+      "ESCALATE: "*) sgr=$'\033[1;33m' ;; # bold yellow — needs a human
+      "WARN: "*) sgr=$'\033[33m' ;;       # yellow — degraded, still going
+      "cc: "*) sgr=$'\033[36m' ;;         # cyan — model call boundaries
+      *) sgr="" ;;
+    esac
+  fi
+  printf '%s[%s]%s %s%s%s\n' "$dim" "$ts" "$off" "$sgr" "$msg" "${sgr:+$off}" >&2
+}
 
 die() {
   log "FATAL: $*"
