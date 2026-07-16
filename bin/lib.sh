@@ -401,6 +401,16 @@ gh_pr_comment() { # <pr-number-or-url> <body>
 # controlled-escalation code, distinct from die's 1 (SPEC §12).
 escalate() {
   [ $# -eq 1 ] || die "usage: escalate <reason>"
+  escalate__record "$1"
+  exit 2
+}
+
+# escalate__record <reason> — everything escalate does except exiting. Split out
+# for the phase-A crash trap (SPEC §12), which must record an escalation while
+# preserving the original exit code: a crash stays a crash to the caller, but the
+# run record must not be left mid-flight.
+escalate__record() {
+  [ $# -eq 1 ] || die "usage: escalate__record <reason>"
   local reason="$1" file ticket_id pr_number
   file="$(rr__file)"
   log "ESCALATE: $reason"
@@ -421,7 +431,40 @@ escalate() {
   else
     log "escalate: no PR yet; skipped PR comment"
   fi
-  exit 2
+}
+
+# phase_a_crash_trap <key> <branch> — EXIT handler, armed by cmd_phase_a only
+# once .status is 'phase_a' (i.e. this process owns an in-flight run).
+#
+# Phase A's window spans a ~$1 model call, a worktree, a commit and a PR. Before
+# this trap, any abnormal exit inside it (die, SIGINT, an OOM/timeout kill) left
+# .status at 'phase_a' — which step 1 reads as "a run is already in progress" and
+# skips forever, with no subcommand able to re-enter it. Ordinary guard failures
+# were always fine (they route through escalate); only crashes stranded a key.
+#
+# Converge a crash on 'escalated': the one status step 1 already re-enters. The
+# original exit code is preserved deliberately — the run becomes retryable, but a
+# crash still reports as a crash to `scan`, rather than being laundered into a
+# tidy escalation the operator never hears about.
+# Reads PHASE_A_KEY/PHASE_A_BRANCH as globals rather than taking arguments: an
+# EXIT trap body is evaluated when the shell exits, by which point cmd_phase_a's
+# locals are out of scope (and `set -u` turns that into a second, confusing
+# failure on top of the real one).
+phase_a_crash_trap() {
+  local rc=$?
+  trap - EXIT INT TERM # never re-enter, whatever happens below
+  [ "$rc" -eq 0 ] && return 0
+  [ -n "${PHASE_A_KEY:-}" ] && [ -n "${PHASE_A_BRANCH:-}" ] || return "$rc"
+  # Only a still-in-flight record is ours to convert; escalate/success already
+  # moved the status on, and rr_init may never have run.
+  [ -n "${RR_FILE:-}" ] && [ -f "${RR_FILE:-}" ] || return "$rc"
+  [ "$(rr_get '.status' 2>/dev/null || printf '')" = "phase_a" ] || return "$rc"
+  log "WARN: phase-a crashed (exit $rc) with the run still in flight — recording an escalation so $PHASE_A_KEY stays retryable"
+  wt_cleanup "$PHASE_A_KEY" "$PHASE_A_BRANCH" ||
+    log "WARN: worktree cleanup failed during crash recovery"
+  escalate__record "phase A crashed (exit $rc) — see the log above for the cause" ||
+    log "WARN: could not record the crash escalation"
+  return "$rc"
 }
 
 # -------------------------------------------------- contract checks (§6) ----

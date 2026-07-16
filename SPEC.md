@@ -147,6 +147,12 @@ the state dir, the branch suffix, the ticket tag, and the PR marker.
 1. **Idempotency check**: if `state/<KEY>/run.json` exists with status ≠ `escalated`,
    or branch `${BRANCH_PREFIX}<KEY>` / an open PR / a ticket tagged `<KEY>` already
    exists → exit 0 with a log line. (Ticket lookup goes through the tracker adapter.)
+   Because only `escalated` is re-enterable, every exit from the in-flight window
+   below must land there: once step 1 passes and status becomes `phase_a`, phase A
+   arms an EXIT trap that converts an abnormal exit (die/signal/kill) into a
+   recorded escalation, preserving the original exit code. Ordinary guard failures
+   already escalate. A run stranded at an in-flight status by a pre-trap crash is
+   recovered with `pipeline.sh reset <ref>`, never by editing run.json (§2.4, §12).
 2. **Fetch incident**: dispatch to the source adapter (see Incident sources) →
    `state/<KEY>/incident.json` (contract §6.0). (Implementer: verify Sentry short-ID
    lookup and ClickUp task/comment endpoint paths against current API docs.)
@@ -415,6 +421,21 @@ Append entries here instead of silently deviating from the spec. Format:
   mechanism — chose the loud path per §2.3: `escalate("budget cap exceeded…")`,
   which records the reason in run.json, notes ticket/PR when they exist, and
   exits 2 (controlled escalation), distinct from `die`'s exit 1 (crash).
+- [2026-07-16] §2.4 promises "Resumable and idempotent", but §5 step 1 achieved
+  idempotency by refusing to re-enter any status except `escalated` — so a run
+  that died abnormally (die/signal/kill) between step 1 and step 10 was stranded
+  at `phase_a` forever: phase-a skips it, phase-b rejects it, report dies on it,
+  and no subcommand could reach it. Observed live: 10 of 13 runs stranded, one
+  after spending $0.66, all still tallied as `ok` by the sweep. Ordinary guard
+  failures were never affected — they route through `escalate`, which step 1
+  re-enters. Chose to make crashes converge on `escalated` via an EXIT trap in
+  phase A rather than add an in-flight/stale status: a new status would need a
+  liveness rule (PID? lease? mtime?) to distinguish "running" from "died", and
+  every consumer would have to learn it. The trap preserves the original exit
+  code, so a crash still reports as `failed` to `scan` rather than being laundered
+  into a clean escalation. Added `pipeline.sh reset <ref>` for records stranded
+  before the trap existed; it refuses `done`/`awaiting_review` (which have a
+  correct next step) and never deletes state.
 - [2026-07-16] §8 set investigate's max-turns at 12, which produced
   `error_max_turns` against a ~19k-file target repo — the call cannot finish
   locating a root cause in 12 turns of Read/Grep/Glob. Raised to 20, matching

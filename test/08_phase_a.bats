@@ -205,3 +205,126 @@ EOF
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ "$(rr_get '.status')" = "awaiting_review" ]
 }
+
+# --- crash recovery (SPEC §5 step 1 / §12) -----------------------------------
+# Ordinary guard failures always escalated; an abnormal exit did not, stranding
+# the key at 'phase_a' where no subcommand could re-enter it. These pin the trap.
+
+@test "phase-a crash mid-flight escalates the run instead of stranding it" {
+  # a malformed result kills cc at the JSON gate — exactly how 5qr died live
+  cat >"$TEST_TMP/envelope_prose.json" <<'EOF'
+{"type":"result","subtype":"success","is_error":false,"result":"Sure! Here is the analysis:\n\n```json\n{\"ok\":true}\n```","total_cost_usd":0.66}
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$TEST_TMP/envelope_prose.json
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 1 ] # a crash still reports as a crash, not as exit 2
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "escalated" ] # ...but the record is re-enterable
+  [[ "$(rr_get '.escalation.reason')" == *"crashed"* ]]
+  [ "$(rr_get '.budget.usd_spent')" = "0.66" ] # the spend is still recorded
+  [ ! -d "$STATE_ROOT/sentry-shop-4f2/wt" ]    # worktree not leaked
+}
+
+@test "phase-a re-enters a run that previously crashed" {
+  cat >"$TEST_TMP/envelope_prose.json" <<'EOF'
+{"type":"result","subtype":"success","is_error":false,"result":"prose, not json","total_cost_usd":0.66}
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$TEST_TMP/envelope_prose.json
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 1 ]
+  # the model behaves on the retry — the run must not be stuck
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_pass.json
+Apply the fix described|$FIX/envelope_resolve_ok.json|$TEST_TMP/edit.sh
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+}
+
+@test "the crash trap does not fire on a clean phase-a" {
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+  [ "$(rr_get '.escalation')" = "null" ]
+  [[ "$output" != *"crashed"* ]]
+}
+
+@test "the crash trap does not fire on an idempotent skip" {
+  run "$PIPELINE" phase-a SHOP-4F2 # first run completes
+  [ "$status" -eq 0 ]
+  run "$PIPELINE" phase-a SHOP-4F2 # second run skips at step 1
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ] # not rewritten by a stray trap
+  [[ "$output" == *"nothing to do"* ]]
+  [[ "$output" != *"crashed"* ]]
+}
+
+# --- reset (SPEC §12) --------------------------------------------------------
+
+@test "reset unsticks a run stranded at phase_a and keeps its history" {
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  # simulate a pre-trap stranded record: in flight, with cost already banked
+  rr_set '.status' 'phase_a'
+  rr_add_cost 0.66
+  local spent_before calls_before
+  spent_before="$(rr_get '.budget.usd_spent')"
+  calls_before="$(rr_get '.budget.calls')"
+  run "$PIPELINE" reset SHOP-4F2
+  [ "$status" -eq 0 ]
+  [ "$(rr_get '.status')" = "escalated" ]
+  [[ "$(rr_get '.escalation.reason')" == *"reset by operator"* ]]
+  [ "$(rr_get '.incident.key')" = "sentry-shop-4f2" ]       # record preserved
+  [ "$(rr_get '.budget.usd_spent')" = "$spent_before" ]     # spend not erased
+  [ "$(rr_get '.budget.calls')" = "$calls_before" ]
+  [ "$(rr_get '.verdict.confidence')" != "null" ]           # verdict preserved
+  [ -f "$RR_FILE" ]                                         # state never deleted
+}
+
+@test "reset refuses a run that is awaiting review" {
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  run "$PIPELINE" reset SHOP-4F2
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"run phase-b, do not reset"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ] # untouched
+}
+
+@test "reset refuses a completed run" {
+  run "$PIPELINE" phase-a SHOP-4F2
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  rr_set '.status' 'done'
+  run "$PIPELINE" reset SHOP-4F2
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"refusing to rewind a completed run"* ]]
+  [ "$(rr_get '.status')" = "done" ]
+}
+
+@test "reset on an already-escalated run is a no-op" {
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_fail.json
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 2 ]
+  run "$PIPELINE" reset SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"already escalated"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [[ "$(rr_get '.escalation.reason')" == *"gate failed"* ]] # original reason kept
+}
+
+@test "reset on an unknown key fails loudly" {
+  run "$PIPELINE" reset SHOP-4F2
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"no run record"* ]]
+}

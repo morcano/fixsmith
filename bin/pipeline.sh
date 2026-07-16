@@ -8,13 +8,17 @@ source "$BIN_DIR/lib.sh"
 
 usage() {
   cat >&2 <<'EOF'
-usage: pipeline.sh <run | phase-a | phase-b | report | status> <ref> [--source sentry|clickup]
+usage: pipeline.sh <run | phase-a | phase-b | report | status | reset> <ref> [--source sentry|clickup]
        pipeline.sh scan [--source sentry]
 
 <ref> is a Sentry short ID (PROJ-123) or a ClickUp task URL/ID; the source is
 auto-detected by shape (--source overrides, e.g. for ClickUp custom task IDs).
 scan discovers incidents itself (SCAN_QUERY, capped by SCAN_MAX_PER_SWEEP)
 and runs phase-a for each.
+
+reset unsticks a run stranded mid-flight by a crash (status phase_a, resolving
+or reporting): it marks the run escalated so phase-a will retry it, keeping the
+run record and its history. It refuses runs that are done or awaiting review.
 EOF
   exit 64
 }
@@ -151,6 +155,15 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   rr_init "$key" "$STATE_DIR/incident.json"
   rr_set '.status' 'phase_a'
   rr_set '.escalation' 'null'
+  # From here the run is in flight: every exit path must leave .status somewhere
+  # step 1 can re-enter (SPEC §12). Armed only after the gates above, so an
+  # idempotent skip is never mistaken for a crash. INT/TERM are routed through
+  # exit so the EXIT trap runs for a Ctrl-C or a kill, not just a die.
+  PHASE_A_KEY="$key"
+  PHASE_A_BRANCH="$branch"
+  trap phase_a_crash_trap EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
   # -- 3. worktree ------------------------------------------------------------
   WT="$(wt_create "$key" "$branch")"
@@ -241,6 +254,9 @@ EOF
   # -- 10. request review; status → awaiting_review ----------------------------------
   gh_pr_comment "${pr_url:-$pr_number}" "@coderabbitai review"
   rr_set '.status' 'awaiting_review'
+  # No longer in flight — disarm before returning, since `run` calls this
+  # in-process and would otherwise carry the trap into phase-b.
+  trap - EXIT INT TERM
   log "phase-a: complete for $key → awaiting_review (pr: ${pr_url:-dry-run})"
 }
 
@@ -631,6 +647,37 @@ cmd_report() { # <key> — SPEC §5 Report: render from run.json, deliver, → d
   log "report: complete for $key → done"
 }
 
+cmd_reset() { # <key> <branch> — unstick a run stranded mid-flight by a crash
+  local key="$1" branch="$2" run_file status
+  run_file="$(rr_path "$key")"
+  [ -f "$run_file" ] || die "reset: no run record for $key"
+  rr_init "$key"
+  status="$(rr_get '.status')"
+  # Only a crashed in-flight run is reset's business. The other statuses each
+  # have a correct next step, and quietly rewinding them would duplicate work
+  # that already happened (SPEC §12).
+  case "$status" in
+    phase_a | resolving | reporting) ;;
+    escalated)
+      log "reset: $key is already escalated — phase-a will retry it as-is; nothing to do"
+      return 0
+      ;;
+    awaiting_review)
+      die "reset: $key has an open PR (#$(rr_get '.pr.number')) — run phase-b, do not reset"
+      ;;
+    done)
+      die "reset: $key is done — refusing to rewind a completed run"
+      ;;
+    *) die "reset: $key has unrecognised status '$status'" ;;
+  esac
+  log "reset: $key is stranded at '$status' — recording an escalation so phase-a can re-enter it"
+  wt_cleanup "$key" "$branch" || log "WARN: worktree cleanup failed during reset"
+  escalate__record "reset by operator from a stranded '$status' run"
+  log "reset: $key → escalated; re-run phase-a (or the next scan sweep) to retry it"
+  # State is never deleted here (CLAUDE.md): the incident, verdict, rounds and
+  # accumulated cost stay on the record, so a reset run keeps its history.
+}
+
 cmd_status() { # <key> — print a run.json summary (SPEC §5)
   local key="$1" run_file state_dir
   run_file="$(rr_path "$key")"
@@ -706,6 +753,12 @@ main() {
       ;;
     phase-a)
       cmd_phase_a "$src" "$ref" "$key"
+      ;;
+    reset)
+      require_env PROJECT_PATH BASE_BRANCH BRANCH_PREFIX
+      profile_load
+      tracker_load
+      cmd_reset "$key" "${BRANCH_PREFIX}${key}"
       ;;
     phase-b)
       cmd_phase_b "$key"
