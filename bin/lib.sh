@@ -476,7 +476,7 @@ cc() {
 
   local -a delays
   read -r -a delays <<<"${CC_RETRY_DELAYS:-30 60 90}"
-  local attempt=0 max_attempts=$((${#delays[@]} + 1)) envelope="" rc=0 delay
+  local attempt=0 max_attempts=$((${#delays[@]} + 1)) envelope="" rc=0 delay reason
   while :; do
     attempt=$((attempt + 1))
     if envelope="$(cd "$WT" && _timeout "$CALL_TIMEOUT" claude -p "$prompt" \
@@ -497,7 +497,8 @@ cc() {
       die "cc: $prompt_file failed after $attempt attempts (last exit: $rc)"
     fi
     delay="${delays[$((attempt - 1))]}"
-    log "cc: transient failure (exit $rc) on $prompt_file — retry $attempt/${#delays[@]} in ${delay}s"
+    reason="$(printf '%s' "$envelope" | jq -r '.subtype // .error.type // (.result|tostring) // empty' 2>/dev/null | head -c 200)"
+    log "cc: transient failure (exit $rc) on $prompt_file${reason:+ — $reason} — retry $attempt/${#delays[@]} in ${delay}s"
     sleep "$delay"
   done
 

@@ -44,7 +44,19 @@ doctor() {
   check_cmd jq "apt-get install jq / brew install jq"
   check_cmd curl "apt-get install curl / brew install curl"
   check_cmd envsubst "install gettext: apt-get install gettext-base / brew install gettext"
-  check_cmd claude "npm install -g @anthropic-ai/claude-code, then run 'claude' once to authenticate"
+
+  if ! command -v claude >/dev/null 2>&1; then
+    miss "claude" "npm install -g @anthropic-ai/claude-code, then run 'claude' once to authenticate"
+  else
+    # Live auth preflight: a stale token surfaces here instead of mid-run.
+    local probe
+    if probe="$(claude -p ok --output-format json --max-turns 1 2>/dev/null)" &&
+      printf '%s' "$probe" | jq -e '.is_error != true' >/dev/null 2>&1; then
+      ok "claude (authenticated)"
+    else
+      miss "claude authentication" "run 'claude' once and '/login' to refresh your subscription token"
+    fi
+  fi
 
   if command -v gh >/dev/null 2>&1; then
     if gh auth status >/dev/null 2>&1; then
