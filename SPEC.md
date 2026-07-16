@@ -331,7 +331,15 @@ cc <allowed_tools> <max_turns> <prompt_file> [VAR=value ...]
   API-equivalent cost; under subscription auth they do not track real spend, so
   capping on them stops runs that cost nothing. Set caps only on API-key auth.
 - Retries transient failures 3× with 30/60/90 s backoff (network/API errors only —
-  not `is_error` results).
+  not `is_error` results, and not a parseable envelope whose `.subtype` is a
+  terminal limit breach — `error_max_turns`, `error_max_budget_usd` — which exits
+  non-zero but reproduces exactly on retry: account its cost and `die`).
+- Passes `--json-schema "$CC_JSON_SCHEMA"` when the caller sets it, constraining
+  `.result` at the source. Prompts demanding JSON-only are a request the model can
+  decline (observed: prose + a ```json fence, rejected by the `jq` gate *after* the
+  call was billed). The schema checks shape; `CC_CONTRACT_JQ` remains the authority
+  on semantic rules and still runs on every result. Schemas live beside their jq
+  gates as `contract_schema_*` in lib.sh.
 - Logs context sizing around each call: a pre-flight estimate of the prompt +
   appended system prompt (a floor — `claude -p` cannot report assembled context
   before a call, and the harness baseline of system prompt, tool schemas and any
@@ -347,7 +355,7 @@ Per-call tool scoping (prefix rules use a significant space before `*`):
 
 | Call            | allowedTools                                   | max-turns |
 |-----------------|------------------------------------------------|-----------|
-| investigate     | `Read,Grep,Glob`                               | 12        |
+| investigate     | `Read,Grep,Glob`                               | 20        |
 | triage_review   | `Read,Bash(gh api *),Bash(gh pr view *)`       | 10        |
 | resolve_finding | `Read,Grep,Glob,Edit,Write`                    | 20        |
 | write_report    | `Read,Write`                                   | 8         |
@@ -407,6 +415,19 @@ Append entries here instead of silently deviating from the spec. Format:
   mechanism — chose the loud path per §2.3: `escalate("budget cap exceeded…")`,
   which records the reason in run.json, notes ticket/PR when they exist, and
   exits 2 (controlled escalation), distinct from `die`'s exit 1 (crash).
+- [2026-07-16] §8 set investigate's max-turns at 12, which produced
+  `error_max_turns` against a ~19k-file target repo — the call cannot finish
+  locating a root cause in 12 turns of Read/Grep/Glob. Raised to 20, matching
+  resolve_finding. This is a ceiling for a pathological case, not a target; the
+  observed successful run used fewer. Revisit if turns become the binding limit
+  again rather than a backstop.
+- [2026-07-16] §6 contracts were enforced only by a post-hoc `jq` gate, so a
+  model that replied with prose + a fenced JSON block burned a full paid call
+  before failing (observed on investigate at $0.66). Added `--json-schema` via
+  `CC_JSON_SCHEMA` as structural enforcement. Chose to keep the jq gate rather
+  than replace it: a JSON Schema cannot express our semantic rules, and the two
+  now have to be updated together — recorded here as a known duplication cost,
+  accepted because dropping either weakens the contract.
 - [2026-07-16] §7 mandated `--max-budget-usd` unconditionally, which killed real
   runs under subscription auth (`error_max_budget_usd` on investigate at the
   $0.50 default). `claude` derives that figure from token usage as notional

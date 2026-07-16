@@ -138,6 +138,67 @@ EOF
   [[ "$output" == *"in=0 out=0"* ]]
 }
 
+@test "cc does not retry a terminal error_max_turns envelope" {
+  cat >"$TEST_TMP/envelope.json" <<'EOF'
+{"type":"result","subtype":"error_max_turns","is_error":false,"result":"","total_cost_usd":0.66}
+EOF
+  export FAKE_CLAUDE_ENVELOPE="$TEST_TMP/envelope.json"
+  export FAKE_CLAUDE_EXIT=1
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$FAKE_CLAUDE_COUNT_FILE")" = "1" ]
+  [[ "$output" == *"terminal error_max_turns"* ]]
+  [[ "$output" != *"retry 1/3"* ]]
+  # the call was billed even though it failed
+  [ "$(rr_get '.budget.usd_spent')" = "0.66" ]
+}
+
+@test "cc does not retry a terminal error_max_budget_usd envelope" {
+  cat >"$TEST_TMP/envelope.json" <<'EOF'
+{"type":"result","subtype":"error_max_budget_usd","is_error":false,"result":"","total_cost_usd":0.50}
+EOF
+  export FAKE_CLAUDE_ENVELOPE="$TEST_TMP/envelope.json"
+  export FAKE_CLAUDE_EXIT=1
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$FAKE_CLAUDE_COUNT_FILE")" = "1" ]
+  [[ "$output" == *"terminal error_max_budget_usd"* ]]
+}
+
+@test "cc still retries a transport failure that carries no envelope" {
+  export FAKE_CLAUDE_FAIL_TIMES=2
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$FAKE_CLAUDE_COUNT_FILE")" = "3" ]
+}
+
+@test "cc passes --json-schema when CC_JSON_SCHEMA is set" {
+  CC_JSON_SCHEMA="$(contract_schema_verdict)" cc 'Read' 5 "$PROMPT" >/dev/null
+  grep -Fxq -- '--json-schema' "$FAKE_CLAUDE_ARGS_LOG"
+  grep -Fq 'incident_key' "$FAKE_CLAUDE_ARGS_LOG"
+}
+
+@test "cc omits --json-schema when CC_JSON_SCHEMA is unset" {
+  cc 'Read' 5 "$PROMPT" >/dev/null
+  run grep -Fxq -- '--json-schema' "$FAKE_CLAUDE_ARGS_LOG"
+  [ "$status" -ne 0 ]
+}
+
+@test "cc rejects a CC_JSON_SCHEMA that is not valid JSON" {
+  export CC_JSON_SCHEMA='{not json'
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"CC_JSON_SCHEMA is not valid JSON"* ]]
+}
+
+@test "every contract_schema_* emits valid JSON Schema" {
+  for c in verdict resolve report lanes; do
+    run "contract_schema_$c"
+    [ "$status" -eq 0 ]
+    printf '%s' "$output" | jq -e '.type == "object" and (.required | length > 0)'
+  done
+}
+
 @test "cc rejects a result that is not valid JSON" {
   cat >"$TEST_TMP/envelope.json" <<'EOF'
 {"type":"result","subtype":"success","is_error":false,"result":"Sorry, here is prose instead.","total_cost_usd":0.01}

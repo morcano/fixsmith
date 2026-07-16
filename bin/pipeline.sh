@@ -158,7 +158,7 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
 
   # -- 4. investigate (judgment, read-only; SPEC §8) ---------------------------
   local verdict
-  verdict="$(CC_CONTRACT_JQ="$(contract_jq_verdict)" cc 'Read,Grep,Glob' 12 \
+  verdict="$(CC_CONTRACT_JQ="$(contract_jq_verdict)" CC_JSON_SCHEMA="$(contract_schema_verdict)" cc 'Read,Grep,Glob' 20 \
     "$(fixsmith_root)/prompts/investigate.md" \
     INCIDENT_JSON="$STATE_DIR/incident.json" INCIDENT_KEY="$key")"
   rr_set '.verdict' "$verdict"
@@ -181,7 +181,7 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   # -- 7. fix (judgment) + checks + optional VERIFY_CMD ---------------------------
   local task fix_out
   task="$(printf '%s' "$verdict" | jq -c '{kind: "verdict", verdict: .}')"
-  fix_out="$(CC_CONTRACT_JQ="$(contract_jq_resolve)" cc 'Read,Grep,Glob,Edit,Write' 20 \
+  fix_out="$(CC_CONTRACT_JQ="$(contract_jq_resolve)" CC_JSON_SCHEMA="$(contract_schema_resolve)" cc 'Read,Grep,Glob,Edit,Write' 20 \
     "$(fixsmith_root)/prompts/resolve_finding.md" TASK_JSON="$task")"
   if [ -z "$(git -C "$WT" status --porcelain)" ]; then
     escalate "no-op fix in phase A: $(printf '%s' "$fix_out" | jq -r '.notes' | head -c 200)"
@@ -194,7 +194,7 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
       task="$(jq -cn --argjson verdict "$verdict" \
         --rawfile vout "$STATE_DIR/logs/verify.log" \
         '{kind: "corrective", verdict: $verdict, verify_output: $vout}')"
-      fix_out="$(CC_CONTRACT_JQ="$(contract_jq_resolve)" cc 'Read,Grep,Glob,Edit,Write' 20 \
+      fix_out="$(CC_CONTRACT_JQ="$(contract_jq_resolve)" CC_JSON_SCHEMA="$(contract_schema_resolve)" cc 'Read,Grep,Glob,Edit,Write' 20 \
         "$(fixsmith_root)/prompts/resolve_finding.md" TASK_JSON="$task")"
       run_cmd_in_wt lint "${LINT_CMD:-}" || escalate "lint failed after corrective pass (see $STATE_DIR/logs/lint.log)"
       run_cmd_in_wt test "${TEST_CMD:-}" || escalate "tests failed after corrective pass (see $STATE_DIR/logs/test.log)"
@@ -400,7 +400,7 @@ cmd_phase_b() { # <key> — SPEC §5 Phase B: resumable, bounded wait/triage/fix
     local findings lanes
     findings="$(collect_findings "$pr_number")"
     printf '%s\n' "$findings" >"$STATE_DIR/logs/findings-round-$n.json"
-    lanes="$(CC_CONTRACT_JQ="$(contract_jq_lanes)" cc 'Read,Bash(gh api *),Bash(gh pr view *)' 10 \
+    lanes="$(CC_CONTRACT_JQ="$(contract_jq_lanes)" CC_JSON_SCHEMA="$(contract_schema_lanes)" cc 'Read,Bash(gh api *),Bash(gh pr view *)' 10 \
       "$(fixsmith_root)/prompts/triage_review.md" \
       FINDINGS_JSON="$findings" PR_NUMBER="$pr_number")"
 
@@ -429,7 +429,7 @@ cmd_phase_b() { # <key> — SPEC §5 Phase B: resumable, bounded wait/triage/fix
     local item task fix_out
     for item in "${items[@]}"; do
       task="$(jq -cn --argjson f "$item" '{kind: "finding", finding: $f}')"
-      fix_out="$(CC_CONTRACT_JQ="$(contract_jq_resolve)" cc 'Read,Grep,Glob,Edit,Write' 20 \
+      fix_out="$(CC_CONTRACT_JQ="$(contract_jq_resolve)" CC_JSON_SCHEMA="$(contract_schema_resolve)" cc 'Read,Grep,Glob,Edit,Write' 20 \
         "$(fixsmith_root)/prompts/resolve_finding.md" TASK_JSON="$task")"
       log "phase-b: $(printf '%s' "$item" | jq -r '.fingerprint') → $(printf '%s' "$fix_out" | jq -r '.notes' | head -c 120)"
     done
@@ -585,7 +585,7 @@ cmd_report() { # <key> — SPEC §5 Report: render from run.json, deliver, → d
   if [ -d "$wt" ]; then WT="$wt"; else WT="$STATE_DIR"; fi
 
   local narrative
-  narrative="$(CC_CONTRACT_JQ="$(contract_jq_report)" cc 'Read,Write' 8 \
+  narrative="$(CC_CONTRACT_JQ="$(contract_jq_report)" CC_JSON_SCHEMA="$(contract_schema_report)" cc 'Read,Write' 8 \
     "$(fixsmith_root)/prompts/write_report.md" \
     RUN_JSON="$run_file" INCIDENT_JSON="$STATE_DIR/incident.json")"
 

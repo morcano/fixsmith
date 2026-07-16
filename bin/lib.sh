@@ -420,6 +420,57 @@ contract_jq_lanes() { # §6.2
       and (.reason | type == "string"))'
 }
 
+# JSON Schemas for `claude --json-schema` (structured output). These constrain
+# the *shape* of .result at the source; the contract_jq_* gates above remain the
+# authority on our semantic rules (confidence bounds, risk-flag vocabulary) and
+# still run on every result. Keep both in sync with SPEC §6.
+
+contract_schema_verdict() { # §6.1
+  printf '%s' '{"type":"object","additionalProperties":false,
+    "required":["incident_key","root_cause","confidence","auto_fixable","files","risk_flags","fix_plan"],
+    "properties":{
+      "incident_key":{"type":"string"},
+      "root_cause":{"type":"string"},
+      "confidence":{"type":"number","minimum":0,"maximum":1},
+      "auto_fixable":{"type":"boolean"},
+      "files":{"type":"array","items":{"type":"string"}},
+      "risk_flags":{"type":"array","items":{"type":"string",
+        "enum":["auth","payments","migration","secrets","external_api"]}},
+      "fix_plan":{"type":"string"}}}'
+}
+
+contract_schema_resolve() { # resolve_finding output (SPEC §4)
+  printf '%s' '{"type":"object","additionalProperties":false,
+    "required":["changed","notes"],
+    "properties":{"changed":{"type":"boolean"},"notes":{"type":"string"}}}'
+}
+
+contract_schema_report() { # §6.4
+  printf '%s' '{"type":"object","additionalProperties":false,
+    "required":["problem","fix_summary","review_summary"],
+    "properties":{"problem":{"type":"string"},"fix_summary":{"type":"string"},
+      "review_summary":{"type":"string"}}}'
+}
+
+contract_schema_lanes() { # §6.2
+  printf '%s' '{"type":"object","additionalProperties":false,
+    "required":["fix_now","ack","escalate"],
+    "properties":{
+      "fix_now":{"type":"array","items":{"type":"object","additionalProperties":false,
+        "required":["fingerprint","path","line","severity","fix_prompt"],
+        "properties":{"fingerprint":{"type":"string"},"path":{"type":"string"},
+          "line":{"type":"number"},
+          "severity":{"type":"string","enum":["critical","major","minor"]},
+          "fix_prompt":{"type":"string"}}}},
+      "ack":{"type":"array","items":{"type":"object","additionalProperties":false,
+        "required":["fingerprint","comment_id","reply"],
+        "properties":{"fingerprint":{"type":"string"},"comment_id":{"type":"number"},
+          "reply":{"type":"string"}}}},
+      "escalate":{"type":"array","items":{"type":"object","additionalProperties":false,
+        "required":["fingerprint","reason"],
+        "properties":{"fingerprint":{"type":"string"},"reason":{"type":"string"}}}}}}'
+}
+
 # ---------------------------------------------------------------- tracker ---
 
 # tracker_load — source adapters/tracker/${TRACKER:-none}.sh and verify it
@@ -465,6 +516,17 @@ cc_log_context_estimate() {
     claude_md="$(wc -c <"$WT/CLAUDE.md" | tr -d ' ')B"
   fi
   log "cc: $(basename "$prompt_file") — prompt ${prompt_chars}B + risk-flags ${sys_chars}B ≈ ${est_tokens} tok (floor; excludes harness baseline), wt CLAUDE.md: ${claude_md}, tools: ${tools}"
+}
+
+# cc_terminal_subtype <envelope> — exit 0 iff the envelope is parseable JSON
+# whose subtype names a deterministic limit breach. These exit non-zero like a
+# transport failure but will reproduce exactly on retry, so cc must not spend
+# three more calls on them.
+cc_terminal_subtype() {
+  [ $# -eq 1 ] || die "usage: cc_terminal_subtype <envelope>"
+  printf '%s' "$1" | jq -e '
+    (.subtype // "") | IN("error_max_turns", "error_max_budget_usd")
+  ' >/dev/null 2>&1
 }
 
 # cc_log_usage <prompt_file> <envelope> — post-flight, the real context numbers.
@@ -533,6 +595,17 @@ cc() {
   budget_cap_enabled "$BUDGET_USD_PER_CALL" &&
     budget_flag=(--max-budget-usd "$BUDGET_USD_PER_CALL")
 
+  # Structured output. Prompts demand JSON-only, but that is a request the model
+  # can decline (observed: prose + a ```json fence, failing the jq gate after the
+  # call was paid for). --json-schema constrains .result at the source; the
+  # CC_CONTRACT_JQ gate still runs, since a schema checks shape, not our rules.
+  local -a schema_flag=()
+  if [ -n "${CC_JSON_SCHEMA:-}" ]; then
+    printf '%s' "$CC_JSON_SCHEMA" | jq -e . >/dev/null 2>&1 ||
+      die "cc: CC_JSON_SCHEMA is not valid JSON"
+    schema_flag=(--json-schema "$CC_JSON_SCHEMA")
+  fi
+
   local -a delays
   read -r -a delays <<<"${CC_RETRY_DELAYS:-30 60 90}"
   local attempt=0 max_attempts=$((${#delays[@]} + 1)) envelope="" rc=0 delay reason
@@ -543,6 +616,7 @@ cc() {
       --allowedTools "$tools" \
       --max-turns "$turns" \
       ${budget_flag[@]+"${budget_flag[@]}"} \
+      ${schema_flag[@]+"${schema_flag[@]}"} \
       --model "$MODEL" \
       --append-system-prompt "$(cat "$risk_flags_file")")"; then
       rc=0
@@ -551,6 +625,14 @@ cc() {
     fi
     if [ "$rc" -eq 0 ] && printf '%s' "$envelope" | jq -e . >/dev/null 2>&1; then
       break
+    fi
+    # A well-formed envelope carrying a terminal subtype is a deterministic
+    # verdict, not a transport blip — retrying re-runs the whole call to fail
+    # identically (SPEC §7). Account its cost and stop.
+    if cc_terminal_subtype "$envelope"; then
+      rr_add_cost "$(printf '%s' "$envelope" | jq -r '.total_cost_usd // 0')"
+      cc_log_usage "$prompt_file" "$envelope"
+      die "cc: $prompt_file returned terminal $(printf '%s' "$envelope" | jq -r '.subtype') — not retrying (raise the corresponding limit)"
     fi
     if [ "$attempt" -ge "$max_attempts" ]; then
       die "cc: $prompt_file failed after $attempt attempts (last exit: $rc)"
