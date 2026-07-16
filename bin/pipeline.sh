@@ -495,7 +495,7 @@ cmd_scan() {
   for ref in "${refs[@]}"; do
     log "scan: processing $ref"
     rc=0
-    "$BIN_DIR/pipeline.sh" phase-a "$ref" || rc=$?
+    "$BIN_DIR/pipeline.sh" phase-a "$ref" --source "$src" || rc=$?
     case "$rc" in
       0) ok=$((ok + 1)) ;;
       2) escalated=$((escalated + 1)) ;;
