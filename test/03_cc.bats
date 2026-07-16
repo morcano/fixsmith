@@ -84,6 +84,35 @@ EOF
   [[ "$output" == *"ESCALATE"* ]]
 }
 
+@test "cc omits --max-budget-usd when the per-call cap is 0 (SPEC §7)" {
+  export BUDGET_USD_PER_CALL=0
+  cc 'Read' 5 "$PROMPT" >/dev/null
+  run grep -Fxq -- '--max-budget-usd' "$FAKE_CLAUDE_ARGS_LOG"
+  [ "$status" -ne 0 ]
+  # the surrounding flags must survive the omission
+  grep -Fxq -- '--max-turns' "$FAKE_CLAUDE_ARGS_LOG"
+  grep -Fxq 'fake-model' "$FAKE_CLAUDE_ARGS_LOG"
+}
+
+@test "cc still accounts cost when the caps are disabled" {
+  export BUDGET_USD_PER_CALL=0 BUDGET_USD_PER_RUN=0
+  cc 'Read' 5 "$PROMPT" >/dev/null
+  [ "$(rr_get '.budget.calls')" = "1" ]
+  [ "$(rr_get '.budget.usd_spent')" = "0.05" ]
+}
+
+@test "cc does not escalate on a per-run cap of 0, however much is spent" {
+  export BUDGET_USD_PER_RUN=0
+  cat >"$TEST_TMP/envelope.json" <<'EOF'
+{"type":"result","subtype":"success","is_error":false,"result":"{\"ok\":true}","total_cost_usd":99.00}
+EOF
+  export FAKE_CLAUDE_ENVELOPE="$TEST_TMP/envelope.json"
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -eq 0 ]
+  [ "$(rr_get '.status')" != "escalated" ]
+  [ "$(rr_get '.budget.usd_spent')" = "99" ]
+}
+
 @test "cc rejects a result that is not valid JSON" {
   cat >"$TEST_TMP/envelope.json" <<'EOF'
 {"type":"result","subtype":"success","is_error":false,"result":"Sorry, here is prose instead.","total_cost_usd":0.01}

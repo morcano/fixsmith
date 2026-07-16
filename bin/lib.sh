@@ -253,8 +253,21 @@ rr_add_cost() { # <usd> — accumulate one judgment call's cost (SPEC §7)
 }
 
 rr_budget_exceeded() { # exit 0 iff budget.usd_spent > BUDGET_USD_PER_RUN
-  jq -e --argjson cap "${BUDGET_USD_PER_RUN:?BUDGET_USD_PER_RUN must be set}" \
+  # A cap of 0 disables the rail (SPEC §7): on subscription auth .total_cost_usd
+  # is notional API-equivalent cost, not money spent, so capping on it is wrong.
+  local cap="${BUDGET_USD_PER_RUN:?BUDGET_USD_PER_RUN must be set}"
+  budget_cap_enabled "$cap" || return 1
+  jq -e --argjson cap "$cap" \
     '.budget.usd_spent > $cap' "$(rr__file)" >/dev/null
+}
+
+# exit 0 iff <cap> is a budget rail that should be enforced (i.e. not 0/empty).
+budget_cap_enabled() {
+  [ $# -eq 1 ] || die "usage: budget_cap_enabled <cap>"
+  case "$1" in
+    "" | 0 | 0.0 | 0.00) return 1 ;;
+    *) return 0 ;;
+  esac
 }
 
 # ---------------------------------------------------------------- worktree --
@@ -438,7 +451,8 @@ tracker_load() {
 # headless in the worktree, retries transport failures (non-zero exit or an
 # unparseable envelope) up to 3× with 30/60/90 s backoff (CC_RETRY_DELAYS
 # overrides, for tests), fails hard on .is_error without retrying, accounts
-# .total_cost_usd into the run record, escalates on a per-run budget breach,
+# .total_cost_usd into the run record, escalates on a per-run budget breach
+# (both caps are skipped when set to 0 — see SPEC §7),
 # validates that .result is JSON (plus the optional CC_CONTRACT_JQ hook),
 # and echoes .result. Requires rr_init to have been called.
 cc() {
@@ -474,6 +488,12 @@ cc() {
   risk_flags_file="$(fixsmith_root)/config/risk-flags.md"
   [ -f "$risk_flags_file" ] || die "cc: missing risk-flag stop list: $risk_flags_file"
 
+  # Only pass --max-budget-usd when a cap is actually configured; the flag caps
+  # on notional API-equivalent cost, which is not real spend on subscription auth.
+  local -a budget_flag=()
+  budget_cap_enabled "$BUDGET_USD_PER_CALL" &&
+    budget_flag=(--max-budget-usd "$BUDGET_USD_PER_CALL")
+
   local -a delays
   read -r -a delays <<<"${CC_RETRY_DELAYS:-30 60 90}"
   local attempt=0 max_attempts=$((${#delays[@]} + 1)) envelope="" rc=0 delay reason
@@ -483,7 +503,7 @@ cc() {
       --output-format json \
       --allowedTools "$tools" \
       --max-turns "$turns" \
-      --max-budget-usd "$BUDGET_USD_PER_CALL" \
+      ${budget_flag[@]+"${budget_flag[@]}"} \
       --model "$MODEL" \
       --append-system-prompt "$(cat "$risk_flags_file")")"; then
       rc=0

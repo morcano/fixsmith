@@ -322,13 +322,20 @@ cc <allowed_tools> <max_turns> <prompt_file> [VAR=value ...]
 - Resolves `${PLACEHOLDERS}` in the prompt file via `envsubst` (explicit var list).
 - Runs `(cd "$WT" && timeout "$CALL_TIMEOUT" claude -p "$prompt" \
     --output-format json --allowedTools "$tools" --max-turns "$turns" \
-    --max-budget-usd "$BUDGET_USD_PER_CALL" --model "$MODEL" \
+    [--max-budget-usd "$BUDGET_USD_PER_CALL"] --model "$MODEL" \
     --append-system-prompt "$(cat config/risk-flags.md)")`.
+- Budget rails are opt-in: `BUDGET_USD_PER_CALL=0` omits `--max-budget-usd`
+  entirely, and `BUDGET_USD_PER_RUN=0` disables the per-run abort. Both must
+  still be *set* (an explicit choice), and `.total_cost_usd` accounting into
+  run.json happens regardless. `claude`'s cost figures are notional
+  API-equivalent cost; under subscription auth they do not track real spend, so
+  capping on them stops runs that cost nothing. Set caps only on API-key auth.
 - Retries transient failures 3× with 30/60/90 s backoff (network/API errors only —
   not `is_error` results).
 - Parses the envelope: fail hard on `.is_error == true`; accumulate `.total_cost_usd`
-  into run.json budget; abort the run when `budget.usd_spent > BUDGET_USD_PER_RUN`;
-  echo `.result` (which itself must parse as JSON per contract — validate with `jq -e`).
+  into run.json budget; abort the run when `budget.usd_spent > BUDGET_USD_PER_RUN`
+  (unless that cap is 0); echo `.result` (which itself must parse as JSON per
+  contract — validate with `jq -e`).
 
 ## 8. Safety model
 
@@ -360,7 +367,7 @@ VERIFY_CMD=                 # optional second-opinion hook (local reviewer CLI)
 CONF_THRESHOLD=0.8  MAX_ROUNDS=3
 SCAN_QUERY="is:unresolved"  SCAN_MAX_PER_SWEEP=5   # pipeline.sh scan (v1.1)
 REVIEW_TIMEOUT_MIN=30  POLL_INTERVAL_SEC=60  CALL_TIMEOUT=15m
-BUDGET_USD_PER_CALL=0.50  BUDGET_USD_PER_RUN=3.00  MODEL=sonnet
+BUDGET_USD_PER_CALL=0     BUDGET_USD_PER_RUN=0     MODEL=sonnet   # 0 = no cap; see §7
 PROTECTED_PATHS="app/Billing/** database/migrations/** app/Auth/**"
 DRY_RUN=0
 ```
@@ -396,6 +403,14 @@ Append entries here instead of silently deviating from the spec. Format:
   mechanism — chose the loud path per §2.3: `escalate("budget cap exceeded…")`,
   which records the reason in run.json, notes ticket/PR when they exist, and
   exits 2 (controlled escalation), distinct from `die`'s exit 1 (crash).
+- [2026-07-16] §7 mandated `--max-budget-usd` unconditionally, which killed real
+  runs under subscription auth (`error_max_budget_usd` on investigate at the
+  $0.50 default). `claude` derives that figure from token usage as notional
+  API-equivalent cost — on a subscription it is not money and capping on it is
+  meaningless. Chose to make both caps opt-in via an explicit `0` rather than to
+  auto-detect the auth mode: detection would be a guess about the user's billing,
+  and silently dropping a spend rail for an API-key user is the worse failure.
+  Both vars stay required so the choice is explicit; cost accounting is unchanged.
 - [2026-07-14] Ref shapes (§5) are underspecified at the edges: Sentry issue
   URLs are rejected as refs (short IDs only, so one issue can't produce two
   keys and defeat idempotency), and ClickUp custom task IDs (`BUG-123`) are

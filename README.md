@@ -127,7 +127,7 @@ error (`die`) · `2` controlled escalation · `64` usage error.
 | `CONF_THRESHOLD` | `0.8` | investigate confidence needed to auto-fix |
 | `MAX_ROUNDS` | `3` | review-loop round cap |
 | `REVIEW_TIMEOUT_MIN` / `POLL_INTERVAL_SEC` | `30` / `60` | CodeRabbit polling |
-| `BUDGET_USD_PER_CALL` / `BUDGET_USD_PER_RUN` | `0.50` / `3.00` | hard spend caps |
+| `BUDGET_USD_PER_CALL` / `BUDGET_USD_PER_RUN` | `0` / `0` | hard spend caps; `0` = uncapped (API-key auth only) |
 | `CALL_TIMEOUT` / `MODEL` | `15m` / `sonnet` | per-judgment-call limits |
 | `VERIFY_CMD` | — | optional second-opinion hook (local reviewer CLI); one corrective pass on failure |
 | `PROTECTED_PATHS` | billing/migrations/auth globs | never auto-edited; see the hook below |
@@ -267,9 +267,12 @@ failing tests, …). Escalations are terminal by design: fix the surroundings,
 then re-run — an `escalated` record does not block a retry, but an existing
 branch/PR/tagged ticket does (idempotency gate).
 
-**What does a run cost?** Each judgment call is capped by
-`BUDGET_USD_PER_CALL` and the run by `BUDGET_USD_PER_RUN`; actual spend is
-accumulated in `run.json.budget` and shown by `status` and in the report.
+**What does a run cost?** Spend is accumulated in `run.json.budget` and shown by
+`status` and in the report. Optionally, each judgment call can be capped by
+`BUDGET_USD_PER_CALL` and the run by `BUDGET_USD_PER_RUN`; both default to `0`
+(uncapped). These are only meaningful on API-key auth — on a Pro/Max
+subscription `claude` still reports a notional API-equivalent cost, so a cap
+aborts runs that cost you nothing.
 
 ## Repository layout
 
