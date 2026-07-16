@@ -64,7 +64,20 @@ EOF
   grep -Fq 'limit=1' "$TEST_TMP/curl.log"
   [ -f "$STATE_ROOT/sentry-shop-4f2/run.json" ]
   [ ! -e "$STATE_ROOT/sentry-shop-9aa" ]
-  [[ "$output" == *"1 issue(s) matched"* ]]
+  # a full batch means truncation — it must not be reported as a match total
+  [[ "$output" == *"taking the 1 newest issue(s)"* ]]
+  [[ "$output" == *"SCAN_MAX_PER_SWEEP=1 reached, more may match"* ]]
+  [[ "$output" != *"1 issue(s) matched"* ]]
+}
+
+@test "scan reports a true total only when the cap is not reached" {
+  export SCAN_MAX_PER_SWEEP=50 # fixture lists 2 issues → short batch
+  seed_handled_9aa             # 9aa is skipped; the list still returns both refs
+  run "$PIPELINE" scan
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"2 issue(s) matched"* ]]
+  [[ "$output" == *"not reached — this is the full set"* ]]
+  [[ "$output" != *"more may match"* ]]
 }
 
 @test "scan honors SCAN_QUERY (url-encoded into the list request)" {

@@ -490,7 +490,15 @@ cmd_scan() {
     log "scan: no issues matched query '$query' — nothing to do"
     return 0
   fi
-  log "scan: ${#refs[@]} issue(s) matched '$query' (cap: $cap)"
+  # The adapter asks the source for at most $cap refs, so a full batch means the
+  # list was truncated — ${#refs[@]} is what we took, never what matched. Saying
+  # "N matched" there reads as a total and hid a 500-issue backlog behind a
+  # constant "5 issue(s) matched". Only a short batch reveals a true total.
+  if [ "${#refs[@]}" -ge "$cap" ]; then
+    log "scan: taking the $cap newest issue(s) for '$query' — SCAN_MAX_PER_SWEEP=$cap reached, more may match (this sweep sees only the head of the list)"
+  else
+    log "scan: ${#refs[@]} issue(s) matched '$query' (cap: $cap, not reached — this is the full set)"
+  fi
   local ref rc ok=0 escalated=0 failed=0
   for ref in "${refs[@]}"; do
     log "scan: processing $ref"
