@@ -113,6 +113,31 @@ EOF
   [ "$(rr_get '.budget.usd_spent')" = "99" ]
 }
 
+@test "cc logs a pre-flight context estimate before invoking claude" {
+  run cc 'Read,Grep,Glob' 12 "$PROMPT" INCIDENT_JSON=/tmp/i.json
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"prompt_basic.md — prompt "* ]]
+  [[ "$output" == *"tok (floor"* ]]
+  [[ "$output" == *"tools: Read,Grep,Glob"* ]]
+}
+
+@test "cc logs real token usage from the envelope after the call" {
+  cat >"$TEST_TMP/envelope.json" <<'EOF'
+{"type":"result","subtype":"success","is_error":false,"num_turns":3,"result":"{\"ok\":true}","total_cost_usd":0.05,"usage":{"input_tokens":7,"output_tokens":11,"cache_read_input_tokens":26684,"cache_creation_input_tokens":18720}}
+EOF
+  export FAKE_CLAUDE_ENVELOPE="$TEST_TMP/envelope.json"
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"in=7 out=11 cache_read=26684 cache_write=18720"* ]]
+  [[ "$output" == *"turns=3"* ]]
+}
+
+@test "cc survives an envelope carrying no usage block" {
+  run cc 'Read' 5 "$PROMPT" # envelope_ok.json fixture has no .usage
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"in=0 out=0"* ]]
+}
+
 @test "cc rejects a result that is not valid JSON" {
   cat >"$TEST_TMP/envelope.json" <<'EOF'
 {"type":"result","subtype":"success","is_error":false,"result":"Sorry, here is prose instead.","total_cost_usd":0.01}

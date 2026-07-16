@@ -444,6 +444,43 @@ tracker_load() {
 
 # ------------------------------------------------------------ cc() (SPEC §7)
 
+# cc_log_context_estimate <prompt_file> <prompt> <risk_flags_file> <tools>
+#
+# Pre-flight, best-effort sizing of what we are about to send. This is only the
+# portion cc controls: `claude -p` has no way to report assembled context before
+# a call, and the harness baseline (system prompt, tool schemas, and any CLAUDE.md
+# picked up from $WT) is typically far larger than the prompt itself — a bare
+# no-op call measures ~45k tokens. Treat the estimate as a floor, not a total;
+# cc_log_usage reports the real numbers afterwards. ~4 chars/token is a rough
+# English heuristic, not a tokenizer.
+cc_log_context_estimate() {
+  [ $# -eq 4 ] || die "usage: cc_log_context_estimate <prompt_file> <prompt> <risk_flags_file> <tools>"
+  local prompt_file="$1" prompt="$2" risk_flags_file="$3" tools="$4"
+  local prompt_chars sys_chars total_chars est_tokens claude_md="none"
+  prompt_chars="${#prompt}"
+  sys_chars="$(wc -c <"$risk_flags_file" | tr -d ' ')"
+  total_chars=$((prompt_chars + sys_chars))
+  est_tokens=$((total_chars / 4))
+  if [ -f "$WT/CLAUDE.md" ]; then
+    claude_md="$(wc -c <"$WT/CLAUDE.md" | tr -d ' ')B"
+  fi
+  log "cc: $(basename "$prompt_file") — prompt ${prompt_chars}B + risk-flags ${sys_chars}B ≈ ${est_tokens} tok (floor; excludes harness baseline), wt CLAUDE.md: ${claude_md}, tools: ${tools}"
+}
+
+# cc_log_usage <prompt_file> <envelope> — post-flight, the real context numbers.
+cc_log_usage() {
+  [ $# -eq 2 ] || die "usage: cc_log_usage <prompt_file> <envelope>"
+  local prompt_file="$1" envelope="$2" line
+  line="$(printf '%s' "$envelope" | jq -r '
+    (.usage // {}) as $u
+    | "in=\($u.input_tokens // 0) out=\($u.output_tokens // 0)"
+      + " cache_read=\($u.cache_read_input_tokens // 0)"
+      + " cache_write=\($u.cache_creation_input_tokens // 0)"
+      + " turns=\(.num_turns // 0) usd=\(.total_cost_usd // 0)"
+  ' 2>/dev/null)" || return 0
+  [ -n "$line" ] && log "cc: $(basename "$prompt_file") context — $line"
+}
+
 # cc <allowed_tools> <max_turns> <prompt_file> [VAR=value ...]
 #
 # Single choke point for all judgment calls. Resolves ${UPPER_SNAKE}
@@ -488,6 +525,8 @@ cc() {
   risk_flags_file="$(fixsmith_root)/config/risk-flags.md"
   [ -f "$risk_flags_file" ] || die "cc: missing risk-flag stop list: $risk_flags_file"
 
+  cc_log_context_estimate "$prompt_file" "$prompt" "$risk_flags_file" "$tools"
+
   # Only pass --max-budget-usd when a cap is actually configured; the flag caps
   # on notional API-equivalent cost, which is not real spend on subscription auth.
   local -a budget_flag=()
@@ -526,6 +565,7 @@ cc() {
   local cost
   cost="$(printf '%s' "$envelope" | jq -r '.total_cost_usd // 0')"
   rr_add_cost "$cost"
+  cc_log_usage "$prompt_file" "$envelope"
   if printf '%s' "$envelope" | jq -e '.is_error == true' >/dev/null; then
     die "cc: claude returned is_error=true for $prompt_file: $(printf '%s' "$envelope" | jq -r '.result // empty' | head -c 300)"
   fi

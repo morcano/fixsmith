@@ -332,6 +332,10 @@ cc <allowed_tools> <max_turns> <prompt_file> [VAR=value ...]
   capping on them stops runs that cost nothing. Set caps only on API-key auth.
 - Retries transient failures 3× with 30/60/90 s backoff (network/API errors only —
   not `is_error` results).
+- Logs context sizing around each call: a pre-flight estimate of the prompt +
+  appended system prompt (a floor — `claude -p` cannot report assembled context
+  before a call, and the harness baseline of system prompt, tool schemas and any
+  worktree `CLAUDE.md` dominates it), and the envelope's real `.usage` after.
 - Parses the envelope: fail hard on `.is_error == true`; accumulate `.total_cost_usd`
   into run.json budget; abort the run when `budget.usd_spent > BUDGET_USD_PER_RUN`
   (unless that cap is 0); echo `.result` (which itself must parse as JSON per
