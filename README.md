@@ -63,6 +63,13 @@ cp .env.example .env    # fill in: PROJECT_PATH, GITHUB_ORG/REPO, SENTRY_* or CL
 
 # 5. first run — always dry-run first, against a throwaway issue
 DRY_RUN=1 ./bin/pipeline.sh phase-a PROJ-123
+
+# a dry run only fakes the *remote* side effects — it still writes
+# state/<key>/ and creates the local fix/<key> branch, so clear both
+# before the real run or the idempotency gate will skip it ("nothing to do"):
+rm -rf state/sentry-proj-123
+git -C ../your-app worktree prune && git -C ../your-app branch -D fix/sentry-proj-123
+
 ./bin/pipeline.sh run PROJ-123
 ```
 
@@ -104,6 +111,7 @@ meanwhile; it finishes in seconds.)
 | `pipeline.sh phase-b <ref>`    | resumable review loop (start it any time after phase A)  |
 | `pipeline.sh report <ref>`     | render + deliver the HTML report                         |
 | `pipeline.sh status <ref>`     | print the run-record summary                             |
+| `pipeline.sh reset <ref>`      | unstick a run stranded mid-flight by a crash: mark it escalated so phase A can retry it (refuses `awaiting_review`/`done`) |
 | `pipeline.sh scan`             | discovery sweep: list matching Sentry issues → phase A each (bounded) |
 
 `phase-a` and `phase-b` are split on purpose: CodeRabbit reviews
@@ -119,7 +127,7 @@ error (`die`) · `2` controlled escalation · `64` usage error.
 |---|---|---|
 | `PROJECT_PATH` | `../your-app` | target repo (sibling clone; needs `origin/$BASE_BRANCH` fetched) |
 | `GITHUB_ORG` / `GITHUB_REPO` | — | where PRs go (`gh` must be authenticated) |
-| `SENTRY_ORG` / `SENTRY_AUTH_TOKEN` | — | Sentry source adapter (scope `event:read`) |
+| `SENTRY_ORG` / `SENTRY_PROJECT` / `SENTRY_AUTH_TOKEN` | — | Sentry source adapter (scope `event:read`); `SENTRY_PROJECT` is required by `scan` |
 | `TRACKER` | `none` | `clickup` \| `github` \| `none` (log-only, great for demos) |
 | `CLICKUP_TOKEN` / `CLICKUP_LIST_ID` | — | ClickUp source + tracker adapter |
 | `PROFILE` | `profiles/generic.env` | provides `TEST_CMD` / `LINT_CMD` (see `profiles/laravel.env`) |
@@ -127,7 +135,7 @@ error (`die`) · `2` controlled escalation · `64` usage error.
 | `CONF_THRESHOLD` | `0.8` | investigate confidence needed to auto-fix |
 | `MAX_ROUNDS` | `3` | review-loop round cap |
 | `REVIEW_TIMEOUT_MIN` / `POLL_INTERVAL_SEC` | `30` / `60` | CodeRabbit polling |
-| `BUDGET_USD_PER_CALL` / `BUDGET_USD_PER_RUN` | `0` / `0` | hard spend caps; `0` = uncapped (API-key auth only) |
+| `BUDGET_USD_PER_CALL` / `BUDGET_USD_PER_RUN` | `0` / `0` | hard spend caps; `0` = uncapped — set real caps on API-key auth only |
 | `CALL_TIMEOUT` / `MODEL` | `15m` / `sonnet` | per-judgment-call limits |
 | `VERIFY_CMD` | — | optional second-opinion hook (local reviewer CLI); one corrective pass on failure |
 | `PROTECTED_PATHS` | billing/migrations/auth globs | never auto-edited; see the hook below |
@@ -142,13 +150,14 @@ Summary of [SPEC §8](SPEC.md) — the full spec is normative:
 
 | Judgment call | allowedTools | max turns |
 |---|---|---|
-| investigate | `Read,Grep,Glob` | 12 |
+| investigate | `Read,Grep,Glob` | 20 |
 | triage_review | `Read,Bash(gh api *),Bash(gh pr view *)` | 10 |
 | resolve_finding | `Read,Grep,Glob,Edit,Write` | 20 |
 | write_report | `Read,Write` | 8 |
 
 - Every `claude -p` call gets the narrowest tool set that can do its job,
-  a per-call budget and timeout; the per-run budget cap aborts loudly.
+  a per-call turn limit and timeout, and (opt-in) spend caps; when set, the
+  per-run budget cap aborts loudly.
   `--dangerously-skip-permissions` never appears in core paths.
 - **Draft PRs only.** No merging, no closing PRs, no deleting branches.
 - The **risk-flag stop list** (`config/risk-flags.md`: auth, payments,
@@ -184,6 +193,10 @@ Re-running any phase is safe: phase A exits 0 if the run record, branch,
 open PR, or a ticket tagged `<KEY>` already exists (an `escalated` run may be
 retried after you fix the surroundings); phase B resumes at the recorded
 round; the report is idempotent once `done`. Nothing is ever created twice.
+
+A run stranded at an in-flight status by a crash (`phase_a`, `resolving`,
+`reporting`) is unstuck with `./bin/pipeline.sh reset <ref>`: it marks the
+run escalated so phase A can retry it, and never deletes state.
 
 ## Continuous operation — scan + a scheduler
 
