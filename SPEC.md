@@ -264,6 +264,7 @@ the same commit. Judgment prompts must demand **JSON only, no prose, no code fen
 ```json
 {
   "incident_key": "sentry-proj-4f2",
+  "pr_title": "Guard cart.total against an empty cart",
   "root_cause": "1–3 sentences",
   "confidence": 0.0,
   "auto_fixable": true,
@@ -273,6 +274,15 @@ the same commit. Judgment prompts must demand **JSON only, no prose, no code fen
 }
 ```
 `risk_flags` values: `auth`, `payments`, `migration`, `secrets`, `external_api`.
+
+`pr_title` is the subject line for the commit and the draft PR: one line,
+imperative, ≤72 chars, no trailing period, describing the *fix* rather than the
+error text. It is authored here because investigate is the only step that has
+both the incident and the root cause, and it must be a purpose-built field: the
+title was previously salvaged from the resolve step's free-text `.notes` and
+truncated with `cut -c1-72`, which shipped PR titles ending mid-word (§12).
+Bash still sanitises defensively (first line, hard cap) — a bound the model is
+asked to respect is not a bound the model is guaranteed to respect.
 
 ### 6.2 lanes (triage_review)
 

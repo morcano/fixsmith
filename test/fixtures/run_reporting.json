@@ -8,15 +8,24 @@
   "status": "reporting",
   "verdict": {
     "incident_key": "sentry-test-1",
+    "pr_title": "Guard cart.total against an empty cart",
     "root_cause": "renderTotal dereferences cart.total without a null guard when the cart is empty.",
     "confidence": 0.92,
     "auto_fixable": true,
-    "files": ["app.txt"],
+    "files": [
+      "app.txt"
+    ],
     "risk_flags": [],
     "fix_plan": "Add a null guard before reading total in app.txt."
   },
-  "ticket": { "id": "none-sentry-test-1", "url": "" },
-  "pr": { "number": 42, "url": "https://github.com/acme/shop/pull/42" },
+  "ticket": {
+    "id": "none-sentry-test-1",
+    "url": ""
+  },
+  "pr": {
+    "number": 42,
+    "url": "https://github.com/acme/shop/pull/42"
+  },
   "rounds": [
     {
       "n": 1,
@@ -27,6 +36,12 @@
     }
   ],
   "escalation": null,
-  "report": { "path": "", "delivered": false },
-  "budget": { "usd_spent": 0.13, "calls": 3 }
+  "report": {
+    "path": "",
+    "delivered": false
+  },
+  "budget": {
+    "usd_spent": 0.13,
+    "calls": 3
+  }
 }

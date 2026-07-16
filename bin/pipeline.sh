@@ -216,9 +216,11 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   fi
 
   # -- 8. commit & push (bash owns side effects; SPEC §2) -------------------------
+  # The subject is the verdict's purpose-built pr_title (§6.1), not a slice of
+  # the resolve step's free-text notes — those are prose about the diff, and
+  # cutting them at 72 chars shipped titles that ended mid-word (SPEC §12).
   local summary
-  summary="$(printf '%s' "$fix_out" | jq -r '.notes' | head -n 1 | cut -c1-72)"
-  [ -n "$summary" ] || summary="$(jq -r '.title' "$STATE_DIR/incident.json" | cut -c1-72)"
+  summary="$(pr_title_sanitize "$verdict" "$(jq -r '.title' "$STATE_DIR/incident.json")")"
   (cd "$WT" && git add -A && git commit -q -m "fix: $summary [$key]") ||
     die "phase-a: git commit failed in $WT"
   side_effect git -C "$WT" push -u origin "$branch"

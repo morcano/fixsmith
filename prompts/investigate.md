@@ -35,6 +35,7 @@ before or after it:
 
 {
   "incident_key": "${INCIDENT_KEY}",
+  "pr_title": "one line, imperative, <= 72 characters",
   "root_cause": "1-3 sentences",
   "confidence": 0.0,
   "auto_fixable": false,
@@ -46,3 +47,17 @@ before or after it:
 Rules: confidence is a number between 0 and 1. risk_flags values may only be:
 auth, payments, migration, secrets, external_api. files lists the files the
 fix would touch (empty when the code could not be located).
+
+pr_title becomes the commit subject and the draft PR title, so write it as a
+subject line, not a sentence: imperative mood, no trailing period, at most 72
+characters, and it must fit in 72 — a title that reads as truncated is wrong
+even if it is short enough. Describe what the fix does, not what the error said;
+never paste the exception text, a stack frame, or a log line into it. When the
+code could not be located (auto_fixable false), still give a title that names
+the problem — it is the fallback subject if a human picks the work up.
+
+Good:  Guard cart.total against an empty cart
+       Retry the review upsert on deadlock
+Bad:   Fixed bug                                    (says nothing)
+       Removed the captureSentryMessage('Turnstile  (truncated mid-word)
+       QueryException: SQLSTATE[40001]: Serializat  (pasted error text)

@@ -218,3 +218,63 @@ EOF
   [ "$status" -ne 0 ]
   [[ "$output" == *"violates contract check"* ]]
 }
+
+# --- pr_title (SPEC §6.1) ----------------------------------------------------
+# The title reaches git and GitHub, so bash never takes the model's word for it.
+
+@test "pr_title_sanitize passes a well-formed title through untouched" {
+  run pr_title_sanitize '{"pr_title":"Guard cart.total against an empty cart"}' "fallback"
+  [ "$output" = "Guard cart.total against an empty cart" ]
+}
+
+@test "pr_title_sanitize falls back when pr_title is missing or empty" {
+  run pr_title_sanitize '{"pr_title":""}' "Sentry: TypeError in renderTotal"
+  [ "$output" = "Sentry: TypeError in renderTotal" ]
+  run pr_title_sanitize '{}' "Sentry: TypeError in renderTotal"
+  [ "$output" = "Sentry: TypeError in renderTotal" ]
+}
+
+@test "pr_title_sanitize keeps only the first line" {
+  run pr_title_sanitize '{"pr_title":"Guard cart.total\n\nlong body here"}' "fb"
+  [ "$output" = "Guard cart.total" ]
+}
+
+@test "pr_title_sanitize truncates on a word boundary, never mid-word" {
+  local long='{"pr_title":"Removed the captureSentryMessage Turnstile script already loaded call from the initialisation path"}'
+  run pr_title_sanitize "$long" "fb"
+  [ "${#output}" -le 72 ]
+  [[ "$output" == *"…" ]]
+  # the shipped bug: cut -c1-72 ended mid-word. The break must be at whitespace.
+  [[ "$output" != *"alread…" ]]
+  [[ "$output" == "Removed the captureSentryMessage Turnstile script already loaded"* ]]
+}
+
+@test "pr_title_sanitize truncates an over-long fallback too" {
+  local fb="Illuminate Database QueryException SQLSTATE 40001 Serialization failure 1213 Deadlock found when trying to get lock"
+  run pr_title_sanitize '{}' "$fb"
+  [ "${#output}" -le 72 ]
+  [[ "$output" == *"…" ]]
+}
+
+@test "pr_title_sanitize strips surrounding whitespace" {
+  run pr_title_sanitize '{"pr_title":"   Guard cart.total   "}' "fb"
+  [ "$output" = "Guard cart.total" ]
+}
+
+@test "the §6.1 contract requires a non-empty pr_title" {
+  run bash -c 'source "$0"; printf "%s" "$1" | jq -e "$(contract_jq_verdict)" >/dev/null' \
+    "$BATS_TEST_DIRNAME/../bin/lib.sh" \
+    '{"incident_key":"k","root_cause":"r","confidence":0.9,"auto_fixable":true,"files":[],"risk_flags":[],"fix_plan":"f"}'
+  [ "$status" -ne 0 ] # missing pr_title
+  run bash -c 'source "$0"; printf "%s" "$1" | jq -e "$(contract_jq_verdict)" >/dev/null' \
+    "$BATS_TEST_DIRNAME/../bin/lib.sh" \
+    '{"incident_key":"k","pr_title":"","root_cause":"r","confidence":0.9,"auto_fixable":true,"files":[],"risk_flags":[],"fix_plan":"f"}'
+  [ "$status" -ne 0 ] # empty pr_title
+}
+
+@test "the §6.1 schema bounds pr_title to a subject line" {
+  run contract_schema_verdict
+  printf '%s' "$output" | jq -e '.properties.pr_title.maxLength == 72'
+  printf '%s' "$output" | jq -e '.properties.pr_title.minLength == 1'
+  printf '%s' "$output" | jq -e '.required | index("pr_title") != null'
+}

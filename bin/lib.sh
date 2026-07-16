@@ -473,7 +473,10 @@ phase_a_crash_trap() {
 # these change together with SPEC §6 and the prompt files.
 
 contract_jq_verdict() { # §6.1
+  # pr_title is bounded by the schema (maxLength) rather than asserted here: a
+  # 73-char title is not worth dying over, and pr_title_sanitize is the backstop.
   printf '%s' '(.incident_key | type == "string")
+    and (.pr_title | type == "string") and (.pr_title | length > 0)
     and (.root_cause | type == "string")
     and (.confidence | type == "number") and .confidence >= 0 and .confidence <= 1
     and (.auto_fixable | type == "boolean")
@@ -505,6 +508,25 @@ contract_jq_lanes() { # §6.2
       and (.reason | type == "string"))'
 }
 
+# pr_title_sanitize <verdict-json> <fallback> → a one-line subject, ≤72 chars.
+#
+# The §6.1 schema bounds pr_title, but a title reaches git and GitHub, so bash
+# does not take the model's word for it: newlines would corrupt a commit subject,
+# and an over-long title is GitHub's problem to truncate, not ours. Truncation
+# here breaks on a word boundary and marks itself with an ellipsis, so a clipped
+# title is legible as clipped rather than silently ending mid-word.
+pr_title_sanitize() {
+  [ $# -eq 2 ] || die "usage: pr_title_sanitize <verdict-json> <fallback>"
+  local title
+  title="$(printf '%s' "$1" | jq -r '.pr_title // ""' | head -n 1 |
+    tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  [ -n "$title" ] || title="$2"
+  if [ "${#title}" -gt 72 ]; then
+    title="$(printf '%s' "${title:0:71}" | sed -e 's/[[:space:]][^[:space:]]*$//' -e 's/[[:space:]]*$//')…"
+  fi
+  printf '%s' "$title"
+}
+
 # JSON Schemas for `claude --json-schema` (structured output). These constrain
 # the *shape* of .result at the source; the contract_jq_* gates above remain the
 # authority on our semantic rules (confidence bounds, risk-flag vocabulary) and
@@ -512,9 +534,10 @@ contract_jq_lanes() { # §6.2
 
 contract_schema_verdict() { # §6.1
   printf '%s' '{"type":"object","additionalProperties":false,
-    "required":["incident_key","root_cause","confidence","auto_fixable","files","risk_flags","fix_plan"],
+    "required":["incident_key","pr_title","root_cause","confidence","auto_fixable","files","risk_flags","fix_plan"],
     "properties":{
       "incident_key":{"type":"string"},
+      "pr_title":{"type":"string","minLength":1,"maxLength":72},
       "root_cause":{"type":"string"},
       "confidence":{"type":"number","minimum":0,"maximum":1},
       "auto_fixable":{"type":"boolean"},
