@@ -13,6 +13,9 @@ judgment step. The session must not make those decisions or touch git.
 2. `./install.sh` must be green: `claude` and `gh` signed in, `jq`, `curl`,
    `envsubst`, bash ≥ 4 (macOS: `brew install bash coreutils gettext`).
 3. Dry-run one pass and read it: `DRY_RUN=1 SCAN_MAX_PER_SWEEP=1 ./bin/pipeline.sh tick`.
+   Then clear what it left behind — `state/<key>/`, the local `fix/<key>`
+   branch in the target repo, and `git worktree prune` there — or the first
+   real tick will skip those incidents as already handled.
 4. Keep `SCAN_MAX_PER_SWEEP` at 1–2: each new incident costs two or more model
    calls of up to `CALL_TIMEOUT` each, and the tick should finish well before
    the next one starts. (An overlapping tick is still safe — the per-incident

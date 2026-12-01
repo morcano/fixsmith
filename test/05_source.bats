@@ -36,6 +36,27 @@ teardown() { fixsmith_test_teardown; }
   [ "$status" -ne 0 ]
 }
 
+@test "source detection reads the URL host, never a look-alike in the query" {
+  [ "$(src_detect 'https://acme.sentry.io/issues/SHOP-4F2?referrer=https://app.clickup.com/t/86d3p8vyr')" = sentry ]
+  [ "$(src_external_id sentry 'https://acme.sentry.io/issues/SHOP-4F2?referrer=https://app.clickup.com/t/x')" = SHOP-4F2 ]
+  run src_detect 'https://evil.example/app.clickup.com/t/86d3p8vyr'
+  [ "$status" -ne 0 ]
+  run src_detect 'https://evil.example/?u=acme.sentry.io/issues/SHOP-4F2'
+  [ "$status" -ne 0 ]
+}
+
+@test "a Sentry link from another organization is refused when SENTRY_ORG is set" {
+  export SENTRY_ORG=acme
+  [ "$(src_external_id sentry 'https://acme.sentry.io/issues/SHOP-4F2')" = SHOP-4F2 ]
+  [ "$(src_external_id sentry 'https://sentry.io/organizations/acme/issues/SHOP-4F2/')" = SHOP-4F2 ]
+  [ "$(src_external_id sentry 'https://us.sentry.io/issues/SHOP-4F2/')" = SHOP-4F2 ] # no org named
+  run src_external_id sentry 'https://other.sentry.io/issues/SHOP-4F2'
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"organization 'other', not SENTRY_ORG 'acme'"* ]]
+  run src_external_id sentry 'https://sentry.io/organizations/other/issues/SHOP-4F2/'
+  [ "$status" -ne 0 ]
+}
+
 @test "src_external_id and incident_key produce canonical §6.0 values" {
   [ "$(src_external_id sentry shop-4f2)" = SHOP-4F2 ]
   # a short-ID URL and the bare short ID name the same incident key

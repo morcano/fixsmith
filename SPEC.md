@@ -604,3 +604,10 @@ Append entries here instead of silently deviating from the spec. Format:
   `report` for runs in `reporting`, each in a child process so one exit never
   ends the pass; exit 1 only when a child crashed. Runs with no PR recorded
   (a DRY_RUN phase A) are skipped rather than failed.
+- [2026-12-01] Review of the Slack/URL work: (a) source detection now reads
+  the URL *host* (`app.clickup.com`, `sentry.io`/`*.sentry.io`), so a look-alike
+  in a path or query string can't switch the source; (b) a Sentry link that
+  names an organization (`<org>.sentry.io`, `/organizations/<org>/`) other
+  than `SENTRY_ORG` is refused, since a short ID is unique only within its
+  org; (c) the run lock treats a PID-less lock younger than a minute as held
+  (its owner may be between mkdir and writing the PID) rather than stale.

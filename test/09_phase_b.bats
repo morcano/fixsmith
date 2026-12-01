@@ -305,6 +305,14 @@ EOF
   [ ! -e "$STATE_ROOT/sentry-shop-4f2/.lock" ] # released on exit
 }
 
+@test "a fresh lock with no PID yet is respected, not taken over" {
+  mkdir -p "$STATE_ROOT/sentry-shop-4f2/.lock" # holder between mkdir and PID write
+  run "$PIPELINE" phase-b SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"another fixsmith process (pid starting)"* ]]
+  [ -d "$STATE_ROOT/sentry-shop-4f2/.lock" ]
+}
+
 @test "phase-b no-op fix escalates" {
   cat >"$FAKE_CLAUDE_MAP" <<EOF
 triaging CodeRabbit review findings|$FIX/envelope_lanes_fix_a.json

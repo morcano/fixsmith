@@ -259,7 +259,14 @@ No Claude session is needed — the pipeline invokes `claude -p` itself:
 **Before scheduling anything:** run one pass as `DRY_RUN=1 ./bin/pipeline.sh
 tick` with a small `SCAN_MAX_PER_SWEEP` and read the output. Every new
 incident can spend up to `BUDGET_USD_PER_RUN`, and every gate-fail files a
-tracker ticket — the first sweep is the expensive and chatty one.
+tracker ticket — the first sweep is the expensive and chatty one. A dry run
+still writes `state/<key>/` and a local `fix/<key>` branch (see Quickstart
+step 5), so clear both, and `git worktree prune` the target repo, before the
+first real tick — otherwise those incidents are skipped as already handled.
+
+The Slack source trusts the channel: whoever can post a matching message
+there chooses which incidents get investigated. Point it at a channel whose
+posters you trust, and narrow it with `SLACK_TRIAGE_MATCH`.
 
 ## Manual real-mode checklist — phase A
 

@@ -149,17 +149,50 @@ digest() {
 # (…sentry.io/issues/PROJ-4F2); a numeric group id would yield a second key for
 # the same issue and defeat idempotency, so it is never accepted here (SPEC §12).
 _sentry_url_short_id() {
-  local seg="$1"
-  case "$seg" in
-    *sentry.io/*issues/*) ;;
+  local url="$1" host path seg org=""
+  host="$(_url_host "$url")"
+  case "$host" in
+    sentry.io | *.sentry.io) ;;
     *) return 1 ;;
   esac
-  seg="${seg%%\?*}"
-  seg="${seg%%#*}"
-  seg="${seg#*/issues/}"
+  path="${url#*://}"
+  path="/${path#*/}"
+  path="${path%%\?*}"
+  path="${path%%#*}"
+  case "$path" in
+    */issues/*) ;;
+    *) return 1 ;;
+  esac
+  seg="${path#*/issues/}"
   seg="${seg%%/*}"
   [[ "$seg" =~ ^[A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9]+$ ]] || return 1
+  # A short ID is only unique within its organization. When the link names one
+  # (…/organizations/<org>/… or <org>.sentry.io) and it is not ours, the same
+  # short ID could resolve to an unrelated issue under SENTRY_ORG — refuse it.
+  case "$path" in
+    /organizations/*) org="${path#/organizations/}" && org="${org%%/*}" ;;
+    *)
+      case "$host" in
+        sentry.io | us.sentry.io | de.sentry.io | www.sentry.io) ;;
+        *.sentry.io) org="${host%.sentry.io}" ;;
+      esac
+      ;;
+  esac
+  if [ -n "$org" ] && [ -n "${SENTRY_ORG:-}" ] && [ "$org" != "$SENTRY_ORG" ]; then
+    log "WARN: Sentry link belongs to organization '$org', not SENTRY_ORG '$SENTRY_ORG' — ignoring: $url"
+    return 1
+  fi
   printf '%s\n' "$seg"
+}
+
+# _url_host <url> → lowercase host of an http(s) URL (no port, no userinfo), so
+# source detection reads the host, never a look-alike in the path or query.
+_url_host() {
+  local h="${1#*://}"
+  h="${h%%[/?#]*}"
+  h="${h##*@}"
+  h="${h%%:*}"
+  printf '%s\n' "$h" | tr '[:upper:]' '[:lower:]'
 }
 
 # src_detect <ref> → sentry|clickup (SPEC §5: auto-detect by shape).
@@ -172,11 +205,11 @@ src_detect() {
   [ $# -eq 1 ] || die "usage: src_detect <ref>"
   local ref="$1"
   case "$ref" in
-    *app.clickup.com*)
-      printf 'clickup\n'
-      return 0
-      ;;
     http://* | https://*)
+      if [ "$(_url_host "$ref")" = "app.clickup.com" ]; then
+        printf 'clickup\n'
+        return 0
+      fi
       if _sentry_url_short_id "$ref" >/dev/null; then
         printf 'sentry\n'
         return 0
@@ -522,6 +555,13 @@ run_lock_acquire() { # <key> — exit 0 when acquired; 1 when a live process hol
     if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
       # shellcheck disable=SC2034 # read by pipeline.sh for its skip message
       RUN_LOCK_HOLDER="$holder"
+      return 1
+    fi
+    # No PID yet may just mean the holder is between its mkdir and writing the
+    # PID. Only a PID-less lock older than a minute is abandoned.
+    if [ -z "$holder" ] && [ -z "$(find "$dir" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+      # shellcheck disable=SC2034 # read by pipeline.sh for its skip message
+      RUN_LOCK_HOLDER="starting"
       return 1
     fi
     log "WARN: taking over a stale lock on $1 (holder ${holder:-unknown} is gone)"
