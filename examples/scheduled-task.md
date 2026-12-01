@@ -24,7 +24,7 @@ judgment step. The session must not make those decisions or touch git.
 - **Schedule:** e.g. hourly on weekdays, or daily shortly after your triage
   post usually lands. Review progress (phase B) only advances on ticks, so
   more frequent ticks mean faster turnaround on CodeRabbit feedback.
-- **Permissions:** allow the Bash command `./bin/pipeline.sh tick` (and
+- **Permissions:** allow the one Bash command in the prompt below (and
   `tail`/`grep` on `state/tick.log` for the summary). Nothing else is needed.
 - **Prompt:**
 
@@ -33,7 +33,8 @@ Run one fixsmith pass from this folder.
 
 1. Start this command in the background, because it can run for a long time,
    and wait for it to finish:
-   ./bin/pipeline.sh tick 2>&1 | tee -a state/tick.log
+   bash -o pipefail -c './bin/pipeline.sh tick 2>&1 | tee -a state/tick.log'
+   (pipefail keeps tick's exit code instead of tee's)
 2. Do not run any other pipeline subcommand, git, or gh command, and do not
    edit any file. If the command fails, report it; do not try to fix or retry.
 3. When it exits, reply with a short summary of this pass only, taken from its

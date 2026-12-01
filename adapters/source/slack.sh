@@ -71,7 +71,13 @@ list_refs() { # <limit>
   while IFS= read -r url; do
     [ -n "$url" ] || continue
     case "$url" in
-      *app.clickup.com/*) key="clickup-$(src_external_id clickup "$url")" ;;
+      *app.clickup.com/t/* | *app.clickup.com/*/t/*)
+        # a task link: …/t/<id> or …/t/<team>/<id>; anything else is not a ref
+        key="$(src_external_id clickup "$url" 2>/dev/null)" || continue
+        [[ "$key" =~ ^[A-Za-z0-9]+$ ]] || continue
+        key="clickup-$key"
+        ;;
+      *app.clickup.com*) continue ;;                                # not a task link
       *) key="sentry-$(_sentry_url_short_id "$url")" || continue ;; # numeric ids: skip
     esac
     key="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]')"
