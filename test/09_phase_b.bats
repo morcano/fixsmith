@@ -207,6 +207,21 @@ EOF
   [ "$(rr_get '.status')" = "reporting" ]
 }
 
+@test "phase-b accepts a real review even when a finding quotes a notice phrase" {
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_review_quotes_notice.json|0
+graphql|$FIX/gh_review_threads.json|0
+issues/42/comments|$FIX/gh_issue_comments.json|0
+pulls/42/comments|$FIX/gh_inline_comments.json|0
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+triaging CodeRabbit review findings|$FIX/envelope_lanes_done.json
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2 --no-wait
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"review activity detected"* ]]
+}
+
 @test "phase-b drops inline comments whose review thread is already resolved" {
   cat >"$FAKE_GH_MAP" <<EOF
 pr view 42|$FIX/gh_pr_view_ready.json|0

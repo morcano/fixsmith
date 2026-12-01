@@ -304,12 +304,17 @@ wait_for_coderabbit() {
   # walkthrough. Counting either as arrival sent triage in before any finding
   # existed — an empty fix_now, `@coderabbitai resolve`, and a "clean" review
   # that never happened. Rate-limit notices are likewise not a review.
+  # Only issue comments are filtered, and only by CodeRabbit's own notice
+  # markers: a submitted review is always a review, and a finding that merely
+  # quotes one of these phrases must not hide it.
   # shellcheck disable=SC2016 # $since is a jq --argjson variable, not shell
-  arrived_jq='[.reviews[]?, .comments[]?]
-    | map(select(((.author.login) // "") | startswith("coderabbitai")))
-    | map(select((.body // "") | test("Review skipped|Bot user detected") | not))
-    | map(select((.body // "") | test("Actions performed|review in progress|Currently processing new changes|Rate limit exceeded"; "i") | not))
-    | map(select(((.submittedAt // .createdAt // "1970-01-01T00:00:00Z") | fromdateiso8601) > $since))
+  arrived_jq='def notice:
+      test("auto-generated reply by CodeRabbit|auto-generated comment: review in progress by coderabbit|auto-generated comment: rate limited by coderabbit|Review skipped|Bot user detected"; "i")
+      or test("(?m)^[> ]*#+ *Rate limit exceeded");
+    def mine: ((.author.login) // "") | startswith("coderabbitai");
+    def newer: ((.submittedAt // .createdAt // "1970-01-01T00:00:00Z") | fromdateiso8601) > $since;
+    ([.reviews[]? | select(mine and newer)]
+      + [.comments[]? | select(mine and newer and ((.body // "") | notice | not))])
     | length > 0'
   # A skip notice needs a retrigger only while no `@coderabbitai review` request
   # has been posted after it. Reading that from the PR (not a process flag)

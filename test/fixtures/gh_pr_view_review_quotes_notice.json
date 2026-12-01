@@ -1,0 +1,11 @@
+{
+  "reviews": [
+    {
+      "author": { "login": "coderabbitai" },
+      "state": "COMMENTED",
+      "submittedAt": "2999-01-01T00:00:10Z",
+      "body": "Actionable comments posted: 1\n\nHandle \"Rate limit exceeded\" before retrying; the review in progress check is also brittle."
+    }
+  ],
+  "comments": []
+}

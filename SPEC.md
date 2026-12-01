@@ -542,7 +542,10 @@ Append entries here instead of silently deviating from the spec. Format:
   triggered") and posts a "review in progress" placeholder, so triage could run
   before any finding existed and close the loop as clean. Chose to exclude
   command acks, in-progress placeholders and rate-limit notices from the arrival
-  check; a review that never lands still ends in the review-timeout escalation.
+  check, matched by CodeRabbit's own notice markers and only on issue comments:
+  a submitted review always counts, so a finding that quotes one of those
+  phrases cannot hide it. A review that never lands still ends in the
+  review-timeout escalation.
 - [2026-12-01] §5 triage data sources: the REST inline-comment list includes
   comments whose review thread is already resolved, so round N re-presented
   findings fixed in round N-1 and invited a no-op fix or a false oscillation.
