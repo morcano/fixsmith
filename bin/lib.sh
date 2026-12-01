@@ -763,6 +763,20 @@ cc_terminal_subtype() {
   ' >/dev/null 2>&1
 }
 
+# cc_is_error_terminal <envelope> — exit 0 iff the envelope parses, has
+# is_error=true, and its message is not a known self-clearing API condition
+# (overload, rate limit, 5xx, network). Such envelopes arrive with a non-zero
+# exit and subtype "success"; retrying them only repeats the same error.
+cc_is_error_terminal() {
+  [ $# -eq 1 ] || die "usage: cc_is_error_terminal <envelope>"
+  printf '%s' "$1" | jq -e '
+    .is_error == true
+    and ((.result // "") | tostring
+      | test("API Error: (429|5[0-9][0-9])|overloaded|rate.?limit|ECONNRESET|ETIMEDOUT|ENOTFOUND|socket hang up|network|timed out"; "i")
+      | not)
+  ' >/dev/null 2>&1
+}
+
 # cc_log_usage <prompt_file> <envelope> — post-flight, the real context numbers.
 cc_log_usage() {
   [ $# -eq 2 ] || die "usage: cc_log_usage <prompt_file> <envelope>"
@@ -860,6 +874,13 @@ cc() {
     if [ "$rc" -eq 0 ] && printf '%s' "$envelope" | jq -e . >/dev/null 2>&1; then
       break
     fi
+    # The CLI also exits non-zero with a well-formed is_error envelope (bad
+    # model name, expired login, exhausted credits — subtype is still
+    # "success"). Those reproduce on retry, so fall through to the is_error
+    # check below; only API-side errors that clear by themselves are retried.
+    if cc_is_error_terminal "$envelope"; then
+      break
+    fi
     # A well-formed envelope carrying a terminal subtype is a deterministic
     # verdict, not a transport blip — retrying re-runs the whole call to fail
     # identically (SPEC §7). Account its cost and stop.
@@ -872,7 +893,9 @@ cc() {
       die "cc: $prompt_file failed after $attempt attempts (last exit: $rc)"
     fi
     delay="${delays[$((attempt - 1))]}"
-    reason="$(printf '%s' "$envelope" | jq -r '.subtype // .error.type // (.result|tostring) // empty' 2>/dev/null | head -c 200)"
+    reason="$(printf '%s' "$envelope" | jq -r '
+      if .is_error == true then (.result | tostring)
+      else (.subtype // .error.type // (.result|tostring) // empty) end' 2>/dev/null | head -c 200)"
     log "cc: transient failure (exit $rc) on $prompt_file${reason:+ — $reason} — retry $attempt/${#delays[@]} in ${delay}s"
     sleep "$delay"
   done

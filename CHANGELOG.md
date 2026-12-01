@@ -30,6 +30,16 @@ All notable changes to fixsmith are documented here. The format follows
 
 ### Fixed
 
+- **macOS schedulers:** `pipeline.sh` adds Homebrew's bin directories to a
+  minimal scheduler PATH and re-executes itself under bash ≥ 4 when started
+  by the system bash 3.2 (which lacks `mapfile`); with no newer bash it stops
+  with an install hint instead of failing mid-run.
+- **`cc` retried non-transient errors:** an `is_error` envelope that exits
+  non-zero (bad model name, expired login, no credits — subtype `success`) was
+  retried three times and logged as "transient failure — success". It now
+  fails at once with the CLI's message; only overload, rate-limit, 5xx and
+  network errors are retried, and the retry log names the error.
+
 - Sentry short IDs whose project slug contains hyphens
   (`WEB-PRODUCTION-5DT`) are auto-detected; they previously needed
   `--source sentry`.

@@ -2,6 +2,35 @@
 # fixsmith entry point (SPEC §5): run | phase-a | phase-b | report | status.
 set -euo pipefail
 
+# Schedulers (cron, the Claude desktop app's scheduled tasks) start with a
+# minimal PATH that leaves out Homebrew, so on macOS `env bash` finds the
+# system bash 3.2 and coreutils' gtimeout is missing. Add the Homebrew prefixes
+# that exist (only when absent, so an interactive PATH order — and the test
+# PATH — is kept), then re-exec under bash >= 4.
+if [ "$(uname -s)" = Darwin ]; then
+  for _fs_dir in /usr/local/bin /opt/homebrew/bin; do
+    case ":$PATH:" in
+      *":$_fs_dir:"*) ;;
+      *) [ -d "$_fs_dir" ] && PATH="$_fs_dir:$PATH" ;;
+    esac
+  done
+  export PATH
+fi
+if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  if [ -z "${FIXSMITH_BASH_REEXEC:-}" ]; then
+    for _fs_bash in "$(command -v bash)" /opt/homebrew/bin/bash /usr/local/bin/bash; do
+      # shellcheck disable=SC2016 # expanded by the candidate bash, not this one
+      if [ -x "$_fs_bash" ] && "$_fs_bash" -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' 2>/dev/null; then
+        export FIXSMITH_BASH_REEXEC=1
+        exec "$_fs_bash" "${BASH_SOURCE[0]}" "$@"
+      fi
+    done
+  fi
+  printf 'FATAL: fixsmith needs bash >= 4, but this is %s and no newer bash was found.\n' "$BASH_VERSION" >&2
+  printf '       macOS: brew install bash coreutils gettext (see ./install.sh)\n' >&2
+  exit 1
+fi
+
 BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bin/lib.sh
 source "$BIN_DIR/lib.sh"
