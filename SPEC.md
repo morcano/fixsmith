@@ -112,6 +112,7 @@ sentry-autopilot/
 ./bin/pipeline.sh run     <ref>   # A → wait → B → report (local convenience)
 ./bin/pipeline.sh phase-a <ref>   # sync part; exits after review is requested
 ./bin/pipeline.sh phase-b <ref>   # resumable: wait/triage/fix loop
+                                  # (--no-wait: check for a review once; §12)
 ./bin/pipeline.sh report  <ref>   # render + deliver report
 ./bin/pipeline.sh status  <ref>   # print run.json summary
 ./bin/pipeline.sh scan            # v1.1: list matching Sentry issues
@@ -555,3 +556,20 @@ Append entries here instead of silently deviating from the spec. Format:
   The same short-ID link form is now accepted by the sentry adapter (resolved
   through the short-ID lookup) and recognised when the clickup adapter scans a
   ticket for Sentry links to enrich.
+- [2026-12-01] Scheduled operation (a Claude app scheduled task, cron) runs
+  each tick as one short-lived process, but §5's `wait_for_coderabbit` blocks
+  for up to `REVIEW_TIMEOUT_MIN` inside a single call — longer than a scheduled
+  session's command limit. Added `phase-b --no-wait`: check once, and when no
+  review has landed before the deadline, log and exit 0 with the status left
+  re-enterable. In that mode the deadline is measured from the last pushed
+  commit, not process start, so a quiet PR still escalates on the first tick
+  past it. The skip-notice retrigger is likewise derived from the PR (a
+  `@coderabbitai review` comment after the notice) rather than a process flag,
+  so ticks don't repeat it. Blocking mode is unchanged.
+- [2026-12-01] Overlapping scheduled runs could put two processes on one key
+  (worktree, branch, run.json). §2.4 idempotency checks are not atomic, so added
+  a per-key lock `state/<KEY>/.lock` (mkdir — atomic on Linux/macOS, where
+  flock(1) is missing — holding the PID) around phase-a/phase-b/report/reset/
+  run. A held lock is a clean skip (exit 0); a lock whose PID is dead is taken
+  over with a WARN. The lock is the one thing under `state/` the pipeline
+  removes: it is coordination, not run history.

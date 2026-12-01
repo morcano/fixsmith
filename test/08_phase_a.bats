@@ -52,6 +52,7 @@ teardown() { fixsmith_test_teardown; }
   [ "$(rr_get '.budget.calls')" = "2" ]
   [ "$(rr_get '.rounds | length')" = "0" ]
   [ "$(rr_get '.escalation')" = "null" ]
+  [ ! -e "$STATE_ROOT/sentry-shop-4f2/.lock" ] # run lock released on success
 
   # worktree + branch + local commit exist; push/PR/review were DRY_RUN-logged
   [ -d "$STATE_ROOT/sentry-shop-4f2/wt" ]
@@ -129,6 +130,7 @@ EOF
   [ ! -d "$STATE_ROOT/sentry-shop-4f2/wt" ]
   run git -C "$PROJECT_PATH" show-ref --verify --quiet refs/heads/fix/sentry-shop-4f2
   [ "$status" -ne 0 ] # the run's own empty branch was removed with the worktree
+  [ ! -e "$STATE_ROOT/sentry-shop-4f2/.lock" ] # and released on escalation
 }
 
 @test "phase-a gate fail then re-run: escalated status allows a retry" {
@@ -225,6 +227,7 @@ EOF
   [[ "$(rr_get '.escalation.reason')" == *"crashed"* ]]
   [ "$(rr_get '.budget.usd_spent')" = "0.66" ] # the spend is still recorded
   [ ! -d "$STATE_ROOT/sentry-shop-4f2/wt" ]    # worktree not leaked
+  [ ! -e "$STATE_ROOT/sentry-shop-4f2/.lock" ]   # lock released by the crash trap
 }
 
 @test "phase-a re-enters a run that previously crashed" {

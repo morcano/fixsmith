@@ -482,7 +482,14 @@ escalate__record() {
 # failure on top of the real one).
 phase_a_crash_trap() {
   local rc=$?
-  trap - EXIT INT TERM # never re-enter, whatever happens below
+  trap - EXIT INT TERM                # never re-enter, whatever happens below
+  phase_a_crash_recover "$rc" || true # its non-zero return must not skip the release under set -e
+  run_lock_release
+  return "$rc"
+}
+
+phase_a_crash_recover() { # <rc> — the conversion itself; see phase_a_crash_trap
+  local rc="$1"
   [ "$rc" -eq 0 ] && return 0
   [ -n "${PHASE_A_KEY:-}" ] && [ -n "${PHASE_A_BRANCH:-}" ] || return "$rc"
   # Only a still-in-flight record is ours to convert; escalate/success already
@@ -495,6 +502,42 @@ phase_a_crash_trap() {
   escalate__record "phase A crashed (exit $rc) — see the log above for the cause" ||
     log "WARN: could not record the crash escalation"
   return "$rc"
+}
+
+# ------------------------------------------------------------- run lock ----
+
+# One process per incident key. A scheduled sweep can fire while the previous
+# one is still in a model call, and two processes on one key would race on the
+# worktree, the branch and run.json. mkdir is the lock primitive because it is
+# atomic everywhere we run (flock(1) is absent on macOS). The holder's PID is
+# recorded so a lock left by a killed process is taken over, not obeyed forever.
+
+run_lock_acquire() { # <key> — exit 0 when acquired; 1 when a live process holds it
+  [ $# -eq 1 ] || die "usage: run_lock_acquire <key>"
+  local dir holder
+  dir="$(dirname "$(rr_path "$1")")/.lock"
+  mkdir -p "$(dirname "$dir")"
+  if ! mkdir "$dir" 2>/dev/null; then
+    holder="$(cat "$dir/pid" 2>/dev/null || printf '')"
+    if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+      # shellcheck disable=SC2034 # read by pipeline.sh for its skip message
+      RUN_LOCK_HOLDER="$holder"
+      return 1
+    fi
+    log "WARN: taking over a stale lock on $1 (holder ${holder:-unknown} is gone)"
+    rm -rf "$dir"
+    mkdir "$dir" 2>/dev/null || return 1
+  fi
+  printf '%s\n' "$$" >"$dir/pid"
+  RUN_LOCK_DIR="$dir"
+}
+
+run_lock_release() { # release the lock this process holds, if any
+  [ -n "${RUN_LOCK_DIR:-}" ] || return 0
+  if [ "$(cat "$RUN_LOCK_DIR/pid" 2>/dev/null || printf '')" = "$$" ]; then
+    rm -rf "$RUN_LOCK_DIR"
+  fi
+  RUN_LOCK_DIR=""
 }
 
 # -------------------------------------------------- contract checks (§6) ----

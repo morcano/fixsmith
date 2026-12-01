@@ -258,7 +258,8 @@ EOF
   rr_set '.status' 'awaiting_review'
   # No longer in flight — disarm before returning, since `run` calls this
   # in-process and would otherwise carry the trap into phase-b.
-  trap - EXIT INT TERM
+  trap - INT TERM
+  trap run_lock_release EXIT
   log "phase-a: complete for $key → awaiting_review (pr: ${pr_url:-dry-run})"
 }
 
@@ -284,8 +285,14 @@ findings_add_fingerprints() {
 # up to REVIEW_TIMEOUT_MIN for coderabbitai activity newer than the last
 # pushed commit; a "Review skipped / Bot user detected" message triggers one
 # explicit @coderabbitai review request; timeout escalates.
+#
+# PHASE_B_NO_WAIT=1 (`phase-b --no-wait`) checks once instead of polling: when
+# no review has landed and the deadline has not passed, it logs and exits 0,
+# leaving the run where the next scheduled tick picks it up. The deadline is then
+# measured from the last pushed commit rather than from process start, since no
+# single process lives long enough to see it (SPEC §12).
 wait_for_coderabbit() {
-  local pr="$1" since posted_retrigger=0 deadline payload
+  local pr="$1" since deadline payload posted_retrigger=0
   local arrived_jq skip_jq
   # Not every CodeRabbit comment is a review. It acknowledges our own
   # `@coderabbitai review` request at once ("Actions performed — Review
@@ -300,21 +307,36 @@ wait_for_coderabbit() {
     | map(select((.body // "") | test("Actions performed|review in progress|Currently processing new changes|Rate limit exceeded"; "i") | not))
     | map(select(((.submittedAt // .createdAt // "1970-01-01T00:00:00Z") | fromdateiso8601) > $since))
     | length > 0'
+  # A skip notice needs a retrigger only while no `@coderabbitai review` request
+  # has been posted after it. Reading that from the PR (not a process flag)
+  # keeps it to one request per skip across scheduled ticks, too.
   # shellcheck disable=SC2016 # $since is a jq --argjson variable, not shell
-  skip_jq='[.comments[]?]
-    | map(select(((.author.login) // "") | startswith("coderabbitai")))
-    | map(select((.body // "") | test("Review skipped|Bot user detected")))
-    | map(select(((.createdAt // "1970-01-01T00:00:00Z") | fromdateiso8601) > $since))
-    | length > 0'
+  skip_jq='def ts: ((.createdAt // "1970-01-01T00:00:00Z") | fromdateiso8601);
+    ([.comments[]?
+      | select(((.author.login) // "") | startswith("coderabbitai"))
+      | select((.body // "") | test("Review skipped|Bot user detected"))
+      | ts | select(. > $since)] | max) as $skip
+    | $skip != null
+      and ([.comments[]?
+        | select(((.author.login) // "") | startswith("coderabbitai") | not)
+        | select((.body // "") | test("^\\s*@coderabbitai review\\s*$"))
+        | ts | select(. >= $skip)] | length) == 0'
   since="$(git -C "$WT" log -1 --format=%ct)"
-  deadline=$(($(date +%s) + REVIEW_TIMEOUT_MIN * 60))
-  log "phase-b: waiting for CodeRabbit on PR #$pr (timeout ${REVIEW_TIMEOUT_MIN}m)"
+  if [ "${PHASE_B_NO_WAIT:-0}" = "1" ]; then
+    deadline=$((since + REVIEW_TIMEOUT_MIN * 60))
+    log "phase-b: checking CodeRabbit on PR #$pr once (deadline ${REVIEW_TIMEOUT_MIN}m after the last push)"
+  else
+    deadline=$(($(date +%s) + REVIEW_TIMEOUT_MIN * 60))
+    log "phase-b: waiting for CodeRabbit on PR #$pr (timeout ${REVIEW_TIMEOUT_MIN}m)"
+  fi
   while :; do
     payload="$(gh pr view "$pr" -R "$(gh_repo)" --json reviews,comments)"
     if printf '%s' "$payload" | jq -e --argjson since "$since" "$arrived_jq" >/dev/null; then
       log "phase-b: review activity detected on PR #$pr"
       return 0
     fi
+    # posted_retrigger covers this process (DRY_RUN posts nothing, and GitHub
+    # may lag); skip_jq covers earlier ticks, by reading our request off the PR.
     if [ "$posted_retrigger" = "0" ] &&
       printf '%s' "$payload" | jq -e --argjson since "$since" "$skip_jq" >/dev/null; then
       log "phase-b: CodeRabbit skipped the bot-authored push — requesting review explicitly"
@@ -323,6 +345,10 @@ wait_for_coderabbit() {
     fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
       escalate "review timeout after ${REVIEW_TIMEOUT_MIN}m on PR #$pr"
+    fi
+    if [ "${PHASE_B_NO_WAIT:-0}" = "1" ]; then
+      log "phase-b: no review on PR #$pr yet — leaving it for the next run (--no-wait)"
+      exit 0
     fi
     sleep "$POLL_INTERVAL_SEC"
   done
@@ -733,6 +759,11 @@ main() {
   local ref="" source_override=""
   while [ $# -gt 0 ]; do
     case "$1" in
+      --no-wait)
+        # phase-b: check for a review once instead of polling (scheduled runs)
+        export PHASE_B_NO_WAIT=1
+        shift
+        ;;
       --source)
         [ $# -ge 2 ] || die "--source requires a value (sentry|clickup)"
         source_override="$2"
@@ -769,6 +800,16 @@ main() {
   # A Sentry URL is only a carrier for its short ID: hand the adapter the
   # canonical short ID so it takes the same lookup path as a bare ref.
   [ "$src" = "sentry" ] && ref="$external_id"
+
+  case "$cmd" in
+    phase-a | phase-b | report | reset | run)
+      if ! run_lock_acquire "$key"; then
+        log "$cmd: another fixsmith process (pid ${RUN_LOCK_HOLDER:-?}) is working on $key — skipping"
+        exit 0
+      fi
+      trap run_lock_release EXIT
+      ;;
+  esac
 
   case "$cmd" in
     status)

@@ -225,6 +225,71 @@ EOF
   jq -e '[.unresolved_threads[].id] == [901]' "$findings"
 }
 
+@test "phase-b --no-wait with no review yet exits 0 and leaves the run for the next tick" {
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_quiet.json|0
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2 --no-wait
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"leaving it for the next run"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "resolving" ]
+  [ "$(rr_get '.escalation')" = "null" ]
+}
+
+@test "phase-b --no-wait escalates once the deadline after the last push has passed" {
+  export REVIEW_TIMEOUT_MIN=0
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_quiet.json|0
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2 --no-wait
+  [ "$status" -eq 2 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [[ "$(rr_get '.escalation.reason')" == "review timeout"* ]]
+}
+
+@test "phase-b --no-wait proceeds normally when the review has landed" {
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+triaging CodeRabbit review findings|$FIX/envelope_lanes_done.json
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2 --no-wait
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "reporting" ]
+}
+
+@test "phase-b does not re-request a review a previous tick already requested" {
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_skipped_retriggered.json|0
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2 --no-wait
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"requesting review explicitly"* ]]
+}
+
+@test "a live lock on the key makes phase-b skip; a stale one is taken over" {
+  mkdir -p "$STATE_ROOT/sentry-shop-4f2/.lock"
+  sleep 300 &
+  holder=$!
+  printf '%s\n' "$holder" >"$STATE_ROOT/sentry-shop-4f2/.lock/pid"
+  run "$PIPELINE" phase-b SHOP-4F2
+  kill "$holder"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"another fixsmith process (pid $holder)"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ] # untouched
+
+  wait "$holder" 2>/dev/null || true # now dead: its lock is stale
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+triaging CodeRabbit review findings|$FIX/envelope_lanes_done.json
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"taking over a stale lock"* ]]
+  [ "$(rr_get '.status')" = "reporting" ]
+  [ ! -e "$STATE_ROOT/sentry-shop-4f2/.lock" ] # released on exit
+}
+
 @test "phase-b no-op fix escalates" {
   cat >"$FAKE_CLAUDE_MAP" <<EOF
 triaging CodeRabbit review findings|$FIX/envelope_lanes_fix_a.json
