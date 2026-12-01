@@ -9,12 +9,16 @@ source "$BIN_DIR/lib.sh"
 usage() {
   cat >&2 <<'EOF'
 usage: pipeline.sh <run | phase-a | phase-b | report | status | reset> <ref> [--source sentry|clickup]
-       pipeline.sh scan [--source sentry]
+       pipeline.sh phase-b <ref> --no-wait
+       pipeline.sh scan [--source sentry|slack]
+       pipeline.sh tick                 # scan + phase-b --no-wait + report, for schedulers
 
 <ref> is a Sentry short ID (PROJ-123) or a ClickUp task URL/ID; the source is
 auto-detected by shape (--source overrides, e.g. for ClickUp custom task IDs).
-scan discovers incidents itself (SCAN_QUERY, capped by SCAN_MAX_PER_SWEEP)
-and runs phase-a for each.
+scan discovers incidents itself (sentry: SCAN_QUERY; slack: the links in the
+newest triage post in SLACK_TRIAGE_CHANNEL), capped by SCAN_MAX_PER_SWEEP,
+and runs phase-a for each. phase-b --no-wait checks for a review once instead
+of polling, for scheduled runs.
 
 reset unsticks a run stranded mid-flight by a crash (status phase_a, resolving
 or reporting): it marks the run escalated so phase-a will retry it, keeping the
@@ -258,7 +262,8 @@ EOF
   rr_set '.status' 'awaiting_review'
   # No longer in flight — disarm before returning, since `run` calls this
   # in-process and would otherwise carry the trap into phase-b.
-  trap - EXIT INT TERM
+  trap - INT TERM
+  trap run_lock_release EXIT
   log "phase-a: complete for $key → awaiting_review (pr: ${pr_url:-dry-run})"
 }
 
@@ -284,30 +289,63 @@ findings_add_fingerprints() {
 # up to REVIEW_TIMEOUT_MIN for coderabbitai activity newer than the last
 # pushed commit; a "Review skipped / Bot user detected" message triggers one
 # explicit @coderabbitai review request; timeout escalates.
+#
+# PHASE_B_NO_WAIT=1 (`phase-b --no-wait`) checks once instead of polling: when
+# no review has landed and the deadline has not passed, it logs and exits 0,
+# leaving the run where the next scheduled tick picks it up. The deadline is then
+# measured from the last pushed commit rather than from process start, since no
+# single process lives long enough to see it (SPEC §12).
 wait_for_coderabbit() {
-  local pr="$1" since posted_retrigger=0 deadline payload
+  local pr="$1" since deadline payload posted_retrigger=0
   local arrived_jq skip_jq
+  # Not every CodeRabbit comment is a review. It acknowledges our own
+  # `@coderabbitai review` request at once ("Actions performed — Review
+  # triggered"), and posts a "review in progress" placeholder before the real
+  # walkthrough. Counting either as arrival sent triage in before any finding
+  # existed — an empty fix_now, `@coderabbitai resolve`, and a "clean" review
+  # that never happened. Rate-limit notices are likewise not a review.
+  # Only issue comments are filtered, and only by CodeRabbit's own notice
+  # markers: a submitted review is always a review, and a finding that merely
+  # quotes one of these phrases must not hide it.
   # shellcheck disable=SC2016 # $since is a jq --argjson variable, not shell
-  arrived_jq='[.reviews[]?, .comments[]?]
-    | map(select(((.author.login) // "") | startswith("coderabbitai")))
-    | map(select((.body // "") | test("Review skipped|Bot user detected") | not))
-    | map(select(((.submittedAt // .createdAt // "1970-01-01T00:00:00Z") | fromdateiso8601) > $since))
+  arrived_jq='def notice:
+      test("auto-generated reply by CodeRabbit|auto-generated comment: review in progress by coderabbit|auto-generated comment: rate limited by coderabbit|Review skipped|Bot user detected"; "i")
+      or test("(?m)^[> ]*#+ *Rate limit exceeded");
+    def mine: ((.author.login) // "") | startswith("coderabbitai");
+    def newer: ((.submittedAt // .createdAt // "1970-01-01T00:00:00Z") | fromdateiso8601) > $since;
+    ([.reviews[]? | select(mine and newer)]
+      + [.comments[]? | select(mine and newer and ((.body // "") | notice | not))])
     | length > 0'
+  # A skip notice needs a retrigger only while no `@coderabbitai review` request
+  # has been posted after it. Reading that from the PR (not a process flag)
+  # keeps it to one request per skip across scheduled ticks, too.
   # shellcheck disable=SC2016 # $since is a jq --argjson variable, not shell
-  skip_jq='[.comments[]?]
-    | map(select(((.author.login) // "") | startswith("coderabbitai")))
-    | map(select((.body // "") | test("Review skipped|Bot user detected")))
-    | map(select(((.createdAt // "1970-01-01T00:00:00Z") | fromdateiso8601) > $since))
-    | length > 0'
+  skip_jq='def ts: ((.createdAt // "1970-01-01T00:00:00Z") | fromdateiso8601);
+    ([.comments[]?
+      | select(((.author.login) // "") | startswith("coderabbitai"))
+      | select((.body // "") | test("Review skipped|Bot user detected"))
+      | ts | select(. > $since)] | max) as $skip
+    | $skip != null
+      and ([.comments[]?
+        | select(((.author.login) // "") | startswith("coderabbitai") | not)
+        | select((.body // "") | test("^\\s*@coderabbitai review\\s*$"))
+        | ts | select(. >= $skip)] | length) == 0'
   since="$(git -C "$WT" log -1 --format=%ct)"
-  deadline=$(($(date +%s) + REVIEW_TIMEOUT_MIN * 60))
-  log "phase-b: waiting for CodeRabbit on PR #$pr (timeout ${REVIEW_TIMEOUT_MIN}m)"
+  if [ "${PHASE_B_NO_WAIT:-0}" = "1" ]; then
+    deadline=$((since + REVIEW_TIMEOUT_MIN * 60))
+    log "phase-b: checking CodeRabbit on PR #$pr once (deadline ${REVIEW_TIMEOUT_MIN}m after the last push)"
+  else
+    deadline=$(($(date +%s) + REVIEW_TIMEOUT_MIN * 60))
+    log "phase-b: waiting for CodeRabbit on PR #$pr (timeout ${REVIEW_TIMEOUT_MIN}m)"
+  fi
   while :; do
     payload="$(gh pr view "$pr" -R "$(gh_repo)" --json reviews,comments)"
     if printf '%s' "$payload" | jq -e --argjson since "$since" "$arrived_jq" >/dev/null; then
       log "phase-b: review activity detected on PR #$pr"
       return 0
     fi
+    # posted_retrigger covers this process (DRY_RUN posts nothing, and GitHub
+    # may lag); skip_jq covers earlier ticks, by reading our request off the PR.
     if [ "$posted_retrigger" = "0" ] &&
       printf '%s' "$payload" | jq -e --argjson since "$since" "$skip_jq" >/dev/null; then
       log "phase-b: CodeRabbit skipped the bot-authored push — requesting review explicitly"
@@ -317,28 +355,43 @@ wait_for_coderabbit() {
     if [ "$(date +%s)" -ge "$deadline" ]; then
       escalate "review timeout after ${REVIEW_TIMEOUT_MIN}m on PR #$pr"
     fi
+    if [ "${PHASE_B_NO_WAIT:-0}" = "1" ]; then
+      log "phase-b: no review on PR #$pr yet — leaving it for the next run (--no-wait)"
+      exit 0
+    fi
     sleep "$POLL_INTERVAL_SEC"
   done
 }
 
 # collect_findings <pr> — merge the three triage data sources (SPEC §5):
 # REST inline comments, GraphQL unresolved reviewThreads, summary comment.
+#
+# The REST list returns every CodeRabbit inline comment ever posted, including
+# ones whose thread has since been resolved (CodeRabbit resolves a thread once a
+# push addresses it). Passing those through put round-1 findings back in front
+# of round-2 triage, where re-queuing an already-fixed item ends in a no-op fix
+# or an oscillation escalation. So the thread query runs first, and inline
+# comments that root a resolved thread are dropped (SPEC §12).
 collect_findings() {
-  local pr="$1" inline threads summary query
-  inline="$(gh api "repos/$(gh_repo)/pulls/$pr/comments" --paginate |
-    jq -s 'add // [] | [.[]
-      | select((.user.login // "") | startswith("coderabbitai"))
-      | select(.in_reply_to_id == null)
-      | {id: .id, path: (.path // "summary"), line: (.line // .original_line // 0), body: (.body // "")}]' |
-    findings_add_fingerprints)"
+  local pr="$1" inline threads_raw threads resolved_ids summary query
   # shellcheck disable=SC2016 # $owner/$repo/$pr are GraphQL variables, not shell
   query='query($owner: String!, $repo: String!, $pr: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { reviewThreads(first: 100) { nodes { isResolved comments(first: 10) { nodes { databaseId path line body author { login } } } } } } } }'
-  threads="$(gh api graphql -f query="$query" \
-    -f owner="$GITHUB_ORG" -f repo="$GITHUB_REPO" -F pr="$pr" |
+  threads_raw="$(gh api graphql -f query="$query" \
+    -f owner="$GITHUB_ORG" -f repo="$GITHUB_REPO" -F pr="$pr")"
+  resolved_ids="$(printf '%s' "$threads_raw" | jq -c '[.data.repository.pullRequest.reviewThreads.nodes[]?
+    | select(.isResolved == true) | .comments.nodes[0].databaseId // empty]')"
+  threads="$(printf '%s' "$threads_raw" |
     jq '[.data.repository.pullRequest.reviewThreads.nodes[]?
       | select(.isResolved == false)
       | (.comments.nodes[0] // {})
       | {id: (.databaseId // 0), path: (.path // "thread"), line: (.line // 0), body: (.body // "")}]' |
+    findings_add_fingerprints)"
+  inline="$(gh api "repos/$(gh_repo)/pulls/$pr/comments" --paginate |
+    jq -s --argjson resolved "$resolved_ids" 'add // [] | [.[]
+      | select((.user.login // "") | startswith("coderabbitai"))
+      | select(.in_reply_to_id == null)
+      | select(.id as $id | $resolved | index($id) | not)
+      | {id: .id, path: (.path // "summary"), line: (.line // .original_line // 0), body: (.body // "")}]' |
     findings_add_fingerprints)"
   summary="$(gh api "repos/$(gh_repo)/issues/$pr/comments" --paginate |
     jq -s 'add // [] | [.[]
@@ -495,17 +548,37 @@ scan_report_pending() {
 # legitimately exits on idempotent skips and escalations). Escalations are
 # controlled outcomes and do not fail the sweep; hard failures are logged,
 # the sweep continues, and the sweep exits 1 at the end (SPEC §12).
+#
+# Sources: sentry (SCAN_QUERY over SENTRY_PROJECT) or slack (the incident links
+# in the newest triage post in SLACK_TRIAGE_CHANNEL, in the post's order; refs
+# are URLs, so phase-a routes each to its own source adapter).
+#
+# Runs that already escalated are skipped unless SCAN_RETRY_ESCALATED=1: a
+# recurring sweep would otherwise re-investigate every escalated incident on
+# every tick — a paid call each time, for a gate that will most likely fail the
+# same way. An explicit `phase-a <ref>` still retries them (SPEC §12).
 cmd_scan() {
-  local src="${1:-sentry}"
-  [ "$src" = "sentry" ] || die "scan: only sentry is supported in v1.1 (got: $src)"
-  require_env SENTRY_ORG SENTRY_PROJECT SENTRY_AUTH_TOKEN
-  local query="${SCAN_QUERY:-is:unresolved}" cap="${SCAN_MAX_PER_SWEEP:-5}" refs_json
-  refs_json="$("$(fixsmith_root)/adapters/source/sentry.sh" --list "$query" "$cap")" ||
-    die "scan: listing issues failed"
+  local src="${1:-sentry}" cap="${SCAN_MAX_PER_SWEEP:-5}" refs_json what
+  case "$src" in
+    sentry)
+      require_env SENTRY_ORG SENTRY_PROJECT SENTRY_AUTH_TOKEN
+      local query="${SCAN_QUERY:-is:unresolved}"
+      what="query '$query'"
+      refs_json="$("$(fixsmith_root)/adapters/source/sentry.sh" --list "$query" "$cap")" ||
+        die "scan: listing issues failed"
+      ;;
+    slack)
+      require_env SLACK_BOT_TOKEN SLACK_TRIAGE_CHANNEL
+      what="the triage post in $SLACK_TRIAGE_CHANNEL"
+      refs_json="$("$(fixsmith_root)/adapters/source/slack.sh" --list "$cap")" ||
+        die "scan: reading the triage post failed"
+      ;;
+    *) die "scan: unsupported source '$src' (sentry|slack)" ;;
+  esac
   local -a refs
   mapfile -t refs < <(printf '%s' "$refs_json" | jq -r '.[]')
   if [ "${#refs[@]}" -eq 0 ]; then
-    log "scan: no issues matched query '$query' — nothing to do"
+    log "scan: no issues matched $what — nothing to do"
     return 0
   fi
   # The adapter asks the source for at most $cap refs, so a full batch means the
@@ -513,15 +586,27 @@ cmd_scan() {
   # "N matched" there reads as a total and hid a 500-issue backlog behind a
   # constant "5 issue(s) matched". Only a short batch reveals a true total.
   if [ "${#refs[@]}" -ge "$cap" ]; then
-    log "scan: taking the $cap newest issue(s) for '$query' — SCAN_MAX_PER_SWEEP=$cap reached, more may match (this sweep sees only the head of the list)"
+    log "scan: taking the first $cap issue(s) from $what — SCAN_MAX_PER_SWEEP=$cap reached, more may match (this sweep sees only the head of the list)"
   else
-    log "scan: ${#refs[@]} issue(s) matched '$query' (cap: $cap, not reached — this is the full set)"
+    log "scan: ${#refs[@]} issue(s) matched $what (cap: $cap, not reached — this is the full set)"
   fi
-  local ref rc ok=0 escalated=0 failed=0
+  local ref rc ok=0 escalated=0 failed=0 skipped=0 ref_key run_file
+  local -a src_args
   for ref in "${refs[@]}"; do
+    if [ "${SCAN_RETRY_ESCALATED:-0}" != "1" ]; then
+      ref_key="$(scan_ref_key "$src" "$ref")"
+      run_file="$(rr_path "$ref_key")"
+      if [ -f "$run_file" ] && [ "$(jq -r '.status' "$run_file")" = "escalated" ]; then
+        log "scan: $ref already escalated ($(jq -r '.escalation.reason // "?"' "$run_file" | head -c 120)) — skipping; set SCAN_RETRY_ESCALATED=1 or run phase-a to retry"
+        skipped=$((skipped + 1))
+        continue
+      fi
+    fi
     log "scan: processing $ref"
+    src_args=()
+    [ "$src" = "slack" ] || src_args=(--source "$src")
     rc=0
-    "$BIN_DIR/pipeline.sh" phase-a "$ref" --source "$src" || rc=$?
+    "$BIN_DIR/pipeline.sh" phase-a "$ref" ${src_args[@]+"${src_args[@]}"} || rc=$?
     case "$rc" in
       0) ok=$((ok + 1)) ;;
       2) escalated=$((escalated + 1)) ;;
@@ -531,8 +616,78 @@ cmd_scan() {
         ;;
     esac
   done
-  log "scan: sweep complete — ok: $ok, escalated: $escalated, failed: $failed"
+  log "scan: sweep complete — ok: $ok, escalated: $escalated, failed: $failed, skipped (escalated earlier): $skipped"
   scan_report_pending
+  [ "$failed" -eq 0 ] || exit 1
+}
+
+scan_ref_key() { # <scan-source> <ref> → incident key (slack refs carry their own source)
+  local src="$1" ref="$2"
+  [ "$src" = "slack" ] && src="$(src_detect "$ref")"
+  incident_key "$src" "$(src_external_id "$src" "$ref")"
+}
+
+# cmd_tick — one pass of continuous operation, for a scheduler (a Claude app
+# scheduled task, cron, a /loop). Everything is a child process so one run's
+# exit (an escalation, a crash) never stops the pass; phase-b uses --no-wait so
+# the pass stays short, and the per-key lock makes overlapping ticks harmless.
+#   1. scan (SCAN_SOURCE) → phase-a for new incidents
+#   2. phase-b --no-wait for every run awaiting or in review
+#   3. report for every run whose review finished
+# Exit 0 when every child ended in a controlled state (0, or 2 = escalated),
+# 1 when any crashed. Bash owns this loop, so the scheduled prompt only has to
+# start it and relay the log (SPEC §2.1, §12).
+cmd_tick() {
+  local state_root f status eid src rc failed=0 advanced=0 reported=0
+  state_root="${STATE_ROOT:-$(fixsmith_root)/state}"
+  log "tick: scan (${SCAN_SOURCE:-sentry})"
+  rc=0
+  "$BIN_DIR/pipeline.sh" scan || rc=$?
+  [ "$rc" -eq 0 ] || {
+    failed=$((failed + 1))
+    log "WARN: tick: scan exited $rc — continuing with runs already in flight"
+  }
+  for f in "$state_root"/*/run.json; do
+    [ -f "$f" ] || continue
+    status="$(jq -r '.status' "$f")"
+    eid="$(jq -r '.incident.external_id' "$f")"
+    src="$(jq -r '.incident.source' "$f")"
+    if [ -z "$eid" ] || [ -z "$src" ]; then continue; fi
+    case "$status" in
+      awaiting_review | resolving)
+        if [ "$(jq -r '.pr.number' "$f")" = "0" ]; then
+          log "tick: $eid has no PR recorded (a DRY_RUN phase A) — skipping phase-b"
+          continue
+        fi
+        rc=0
+        "$BIN_DIR/pipeline.sh" phase-b "$eid" --source "$src" --no-wait || rc=$?
+        advanced=$((advanced + 1))
+        ;;
+      *) continue ;;
+    esac
+    case "$rc" in
+      0 | 2) ;;
+      *)
+        failed=$((failed + 1))
+        log "WARN: tick: phase-b failed for $eid (exit $rc)"
+        ;;
+    esac
+  done
+  # A second pass, so a review that finished in step 2 is reported this tick.
+  for f in "$state_root"/*/run.json; do
+    [ -f "$f" ] || continue
+    [ "$(jq -r '.status' "$f")" = "reporting" ] || continue
+    eid="$(jq -r '.incident.external_id' "$f")"
+    src="$(jq -r '.incident.source' "$f")"
+    rc=0
+    "$BIN_DIR/pipeline.sh" report "$eid" --source "$src" || rc=$?
+    reported=$((reported + 1))
+    [ "$rc" -eq 0 ] || {
+      failed=$((failed + 1))
+      log "WARN: tick: report failed for $eid (exit $rc)"
+    }
+  done
+  log "tick: complete — reviews checked: $advanced, reports: $reported, failures: $failed"
   [ "$failed" -eq 0 ] || exit 1
 }
 
@@ -715,6 +870,11 @@ main() {
   local ref="" source_override=""
   while [ $# -gt 0 ]; do
     case "$1" in
+      --no-wait)
+        # phase-b: check for a review once instead of polling (scheduled runs)
+        export PHASE_B_NO_WAIT=1
+        shift
+        ;;
       --source)
         [ $# -ge 2 ] || die "--source requires a value (sentry|clickup)"
         source_override="$2"
@@ -730,9 +890,16 @@ main() {
         ;;
     esac
   done
+  if [ "$cmd" = "tick" ]; then
+    if [ -n "$ref" ] || [ -n "$source_override" ]; then
+      die "tick takes no arguments (SCAN_SOURCE picks the scan source)"
+    fi
+    cmd_tick
+    return 0
+  fi
   if [ "$cmd" = "scan" ]; then
     [ -z "$ref" ] || die "scan takes no <ref> — it discovers incidents itself (SCAN_QUERY filters)"
-    cmd_scan "${source_override:-sentry}"
+    cmd_scan "${source_override:-${SCAN_SOURCE:-sentry}}"
     return 0
   fi
   [ -n "$ref" ] || usage
@@ -748,6 +915,19 @@ main() {
   fi
   external_id="$(src_external_id "$src" "$ref")"
   key="$(incident_key "$src" "$external_id")"
+  # A Sentry URL is only a carrier for its short ID: hand the adapter the
+  # canonical short ID so it takes the same lookup path as a bare ref.
+  [ "$src" = "sentry" ] && ref="$external_id"
+
+  case "$cmd" in
+    phase-a | phase-b | report | reset | run)
+      if ! run_lock_acquire "$key"; then
+        log "$cmd: another fixsmith process (pid ${RUN_LOCK_HOLDER:-?}) is working on $key — skipping"
+        exit 0
+      fi
+      trap run_lock_release EXIT
+      ;;
+  esac
 
   case "$cmd" in
     status)

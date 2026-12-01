@@ -176,6 +176,143 @@ EOF
   [ "$(rr_get '.status')" = "reporting" ]
 }
 
+@test "phase-b does not mistake CodeRabbit's command ack or progress note for a review" {
+  export REVIEW_TIMEOUT_MIN=0
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_ack_only.json|0
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2
+  # only acks and a placeholder so far: keep waiting (here: time out), never triage
+  [ "$status" -eq 2 ]
+  [[ "$output" != *"review activity detected"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [[ "$(rr_get '.escalation.reason')" == "review timeout"* ]]
+}
+
+@test "phase-b waits past the ack until the real review lands" {
+  cat >"$FAKE_GH_MAP" <<EOF
+once:pr view 42|$FIX/gh_pr_view_ack_only.json|0
+pr view 42|$FIX/gh_pr_view_ready.json|0
+graphql|$FIX/gh_review_threads.json|0
+issues/42/comments|$FIX/gh_issue_comments.json|0
+pulls/42/comments|$FIX/gh_inline_comments.json|0
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+triaging CodeRabbit review findings|$FIX/envelope_lanes_done.json
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'review activity detected' <<<"$output")" -eq 1 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "reporting" ]
+}
+
+@test "phase-b accepts a real review even when a finding quotes a notice phrase" {
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_review_quotes_notice.json|0
+graphql|$FIX/gh_review_threads.json|0
+issues/42/comments|$FIX/gh_issue_comments.json|0
+pulls/42/comments|$FIX/gh_inline_comments.json|0
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+triaging CodeRabbit review findings|$FIX/envelope_lanes_done.json
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2 --no-wait
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"review activity detected"* ]]
+}
+
+@test "phase-b drops inline comments whose review thread is already resolved" {
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_ready.json|0
+graphql|$FIX/gh_review_threads.json|0
+issues/42/comments|$FIX/gh_issue_comments.json|0
+pulls/42/comments|$FIX/gh_inline_comments_with_resolved.json|0
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+triaging CodeRabbit review findings|$FIX/envelope_lanes_done.json
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2
+  [ "$status" -eq 0 ]
+  findings="$STATE_ROOT/sentry-shop-4f2/logs/findings-round-1.json"
+  # 901 roots an open thread and stays; 800's thread was resolved last round
+  jq -e '[.inline_comments[].id] == [901]' "$findings"
+  jq -e '[.unresolved_threads[].id] == [901]' "$findings"
+}
+
+@test "phase-b --no-wait with no review yet exits 0 and leaves the run for the next tick" {
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_quiet.json|0
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2 --no-wait
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"leaving it for the next run"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "resolving" ]
+  [ "$(rr_get '.escalation')" = "null" ]
+}
+
+@test "phase-b --no-wait escalates once the deadline after the last push has passed" {
+  export REVIEW_TIMEOUT_MIN=0
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_quiet.json|0
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2 --no-wait
+  [ "$status" -eq 2 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [[ "$(rr_get '.escalation.reason')" == "review timeout"* ]]
+}
+
+@test "phase-b --no-wait proceeds normally when the review has landed" {
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+triaging CodeRabbit review findings|$FIX/envelope_lanes_done.json
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2 --no-wait
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "reporting" ]
+}
+
+@test "phase-b does not re-request a review a previous tick already requested" {
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_skipped_retriggered.json|0
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2 --no-wait
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"requesting review explicitly"* ]]
+}
+
+@test "a live lock on the key makes phase-b skip; a stale one is taken over" {
+  mkdir -p "$STATE_ROOT/sentry-shop-4f2/.lock"
+  sleep 300 &
+  holder=$!
+  printf '%s\n' "$holder" >"$STATE_ROOT/sentry-shop-4f2/.lock/pid"
+  run "$PIPELINE" phase-b SHOP-4F2
+  kill "$holder"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"another fixsmith process (pid $holder)"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ] # untouched
+
+  wait "$holder" 2>/dev/null || true # now dead: its lock is stale
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+triaging CodeRabbit review findings|$FIX/envelope_lanes_done.json
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"taking over a stale lock"* ]]
+  [ "$(rr_get '.status')" = "reporting" ]
+  [ ! -e "$STATE_ROOT/sentry-shop-4f2/.lock" ] # released on exit
+}
+
+@test "a fresh lock with no PID yet is respected, not taken over" {
+  mkdir -p "$STATE_ROOT/sentry-shop-4f2/.lock" # holder between mkdir and PID write
+  run "$PIPELINE" phase-b SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"another fixsmith process (pid starting)"* ]]
+  [ -d "$STATE_ROOT/sentry-shop-4f2/.lock" ]
+}
+
 @test "phase-b no-op fix escalates" {
   cat >"$FAKE_CLAUDE_MAP" <<EOF
 triaging CodeRabbit review findings|$FIX/envelope_lanes_fix_a.json
@@ -224,4 +361,46 @@ EOF
   [ "$(cat "$TEST_TMP/mid.status")" = "resolving" ]
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ "$(rr_get '.status')" = "reporting" ]
+}
+
+# --- tick: one scheduled pass (scan → phase-b --no-wait → report) -------------
+
+@test "tick advances a run whose review landed all the way to done" {
+  export SENTRY_AUTH_TOKEN=fake SENTRY_ORG=acme SENTRY_PROJECT=shop
+  export FAKE_CURL_MAP="$TEST_TMP/curl.map"
+  cat >"$FAKE_CURL_MAP" <<EOF
+/projects/acme/shop/issues/|$FIX/sentry_issue_list_empty.json|0
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+triaging CodeRabbit review findings|$FIX/envelope_lanes_done.json
+narrative for the incident-fix report|$FIX/envelope_report.json
+EOF
+  run "$PIPELINE" tick
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"tick: complete — reviews checked: 1, reports: 1, failures: 0"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "done" ]
+}
+
+@test "tick leaves a run without a review for the next pass" {
+  export SENTRY_AUTH_TOKEN=fake SENTRY_ORG=acme SENTRY_PROJECT=shop
+  export FAKE_CURL_MAP="$TEST_TMP/curl.map"
+  cat >"$FAKE_CURL_MAP" <<EOF
+/projects/acme/shop/issues/|$FIX/sentry_issue_list_empty.json|0
+EOF
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_quiet.json|0
+EOF
+  run "$PIPELINE" tick
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"leaving it for the next run"* ]]
+  [[ "$output" == *"reports: 0, failures: 0"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "resolving" ]
+}
+
+@test "tick rejects arguments" {
+  run "$PIPELINE" tick SHOP-4F2
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"tick takes no arguments"* ]]
 }

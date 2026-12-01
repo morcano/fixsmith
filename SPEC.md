@@ -83,7 +83,8 @@ sentry-autopilot/
 │   └── write_report.md        # fills templates/report.html from run.json
 ├── adapters/source/
 │   ├── sentry.sh              # issue + latest event by short ID → incident.json
-│   └── clickup.sh             # task + comments; extracts embedded Sentry links
+│   ├── clickup.sh             # task + comments; extracts embedded Sentry links
+│   └── slack.sh               # optional, scan only: links in a triage post
 ├── adapters/tracker/
 │   ├── clickup.sh             # create_ticket / update_ticket / attach_file (curl)
 │   ├── github_issues.sh       # optional alternative
@@ -112,11 +113,15 @@ sentry-autopilot/
 ./bin/pipeline.sh run     <ref>   # A → wait → B → report (local convenience)
 ./bin/pipeline.sh phase-a <ref>   # sync part; exits after review is requested
 ./bin/pipeline.sh phase-b <ref>   # resumable: wait/triage/fix loop
+                                  # (--no-wait: check for a review once; §12)
 ./bin/pipeline.sh report  <ref>   # render + deliver report
 ./bin/pipeline.sh status  <ref>   # print run.json summary
 ./bin/pipeline.sh scan            # v1.1: list matching Sentry issues
                                   # (SCAN_QUERY, capped by SCAN_MAX_PER_SWEEP)
                                   # → phase-a each; prints pending phase-b refs
+                                  # SCAN_SOURCE=slack: links in a triage post
+./bin/pipeline.sh tick            # scheduler pass: scan → phase-b --no-wait
+                                  # → report (§12)
 ```
 
 `<ref>` is a Sentry short ID (`PROJ-123`) or a ClickUp task URL/ID; the source is
@@ -393,7 +398,10 @@ PROFILE=profiles/generic.env
 BASE_BRANCH=main  BRANCH_PREFIX=fix/  PR_TITLE_PREFIX=
 VERIFY_CMD=                 # optional second-opinion hook (local reviewer CLI)
 CONF_THRESHOLD=0.8  MAX_ROUNDS=3
-SCAN_QUERY="is:unresolved"  SCAN_MAX_PER_SWEEP=5   # pipeline.sh scan (v1.1)
+SCAN_SOURCE=sentry  SCAN_QUERY="is:unresolved"  SCAN_MAX_PER_SWEEP=5   # scan (v1.1)
+SCAN_RETRY_ESCALATED=0
+SLACK_BOT_TOKEN= SLACK_TRIAGE_CHANNEL= SLACK_TRIAGE_LOOKBACK_HOURS=24   # optional
+SLACK_TRIAGE_MATCH= SLACK_TRIAGE_STOP_AT=
 REVIEW_TIMEOUT_MIN=30  POLL_INTERVAL_SEC=60  CALL_TIMEOUT=15m
 BUDGET_USD_PER_CALL=0     BUDGET_USD_PER_RUN=0     MODEL=sonnet   # 0 = no cap; see §7
 PROTECTED_PATHS="app/Billing/** database/migrations/** app/Auth/**"
@@ -521,3 +529,85 @@ Append entries here instead of silently deviating from the spec. Format:
   REVIEW_TIMEOUT_MIN and escalates quiet PRs, so sweeping it would
   mass-escalate slow reviews — scan prints pending phase-b refs instead and
   leaves the timing to the scheduler.
+- [2026-12-01] The 2026-07-14 ref-shape entry rejected every Sentry URL, but the
+  daily Sentry triage posts that feed this pipeline link issues as
+  `…sentry.io/issues/<SHORT-ID>`, so a link pasted from a post failed at
+  `src_detect`. The concern behind the rule was two keys for one issue; a URL
+  whose `/issues/` segment *is* the short ID cannot produce one. Chose to accept
+  short-ID URLs (reduced to the short ID before keying and before the adapter
+  call) and keep rejecting numeric-id URLs.
+- [2026-12-01] §5 `wait_for_coderabbit` counted any `coderabbitai` comment newer
+  than the last commit as review arrival. CodeRabbit acknowledges our own
+  `@coderabbitai review` request immediately ("Actions performed — Review
+  triggered") and posts a "review in progress" placeholder, so triage could run
+  before any finding existed and close the loop as clean. Chose to exclude
+  command acks, in-progress placeholders and rate-limit notices from the arrival
+  check, matched by CodeRabbit's own notice markers and only on issue comments:
+  a submitted review always counts, so a finding that quotes one of those
+  phrases cannot hide it. A review that never lands still ends in the
+  review-timeout escalation.
+- [2026-12-01] §5 triage data sources: the REST inline-comment list includes
+  comments whose review thread is already resolved, so round N re-presented
+  findings fixed in round N-1 and invited a no-op fix or a false oscillation.
+  Chose to drop inline comments that root a resolved thread (by `databaseId`),
+  keeping the three sources otherwise unchanged; when the thread query returns
+  nothing, no inline comment is dropped.
+- [2026-12-01] §7 says `cc` echoes `.result`. With `--json-schema`, `claude -p`
+  returns the schema-validated object in `.structured_output`; `.result` is the
+  final text (identical JSON on CLI 2.1.x, but not what the schema constrains).
+  Chose to prefer `.structured_output` when it is an object and fall back to
+  `.result`, so schema-less calls are unchanged.
+- [2026-12-01] `src_detect` recognised a Sentry short ID only as
+  `<slug>-<suffix>` with no hyphen inside the slug, but Sentry derives the
+  prefix from the project slug, which may contain hyphens
+  (`WEB-PRODUCTION-5DT`). Every ID from such a project therefore failed
+  auto-detection and needed `--source sentry`. Widened the shape to allow
+  hyphens in the prefix; the last hyphen still separates the suffix.
+  The same short-ID link form is now accepted by the sentry adapter (resolved
+  through the short-ID lookup) and recognised when the clickup adapter scans a
+  ticket for Sentry links to enrich.
+- [2026-12-01] Scheduled operation (a Claude app scheduled task, cron) runs
+  each tick as one short-lived process, but §5's `wait_for_coderabbit` blocks
+  for up to `REVIEW_TIMEOUT_MIN` inside a single call — longer than a scheduled
+  session's command limit. Added `phase-b --no-wait`: check once, and when no
+  review has landed before the deadline, log and exit 0 with the status left
+  re-enterable. In that mode the deadline is measured from the last pushed
+  commit, not process start, so a quiet PR still escalates on the first tick
+  past it. The skip-notice retrigger is likewise derived from the PR (a
+  `@coderabbitai review` comment after the notice) rather than a process flag,
+  so ticks don't repeat it. Blocking mode is unchanged.
+- [2026-12-01] Overlapping scheduled runs could put two processes on one key
+  (worktree, branch, run.json). §2.4 idempotency checks are not atomic, so added
+  a per-key lock `state/<KEY>/.lock` (mkdir — atomic on Linux/macOS, where
+  flock(1) is missing — holding the PID) around phase-a/phase-b/report/reset/
+  run. A held lock is a clean skip (exit 0); a lock whose PID is dead is taken
+  over with a WARN. The lock is the one thing under `state/` the pipeline
+  removes: it is coordination, not run history.
+- [2026-12-01] Teams that already rank incidents in a daily Slack post wanted
+  the pipeline to work from that ranking rather than a Sentry query. Added an
+  optional `slack` scan source. Chosen shape, to stay org-agnostic and keep
+  judgment out of discovery: it is discovery-only (refs, never incident.json),
+  it harvests links rather than parsing any post format — Sentry short-ID
+  issue URLs and ClickUp task URLs, deduped, in post order — and every
+  org-specific choice (channel, which post, where to stop reading) is a
+  `SLACK_TRIAGE_*` setting. Numeric-id Sentry links are skipped for the same
+  two-keys reason as refs. REST + token, not MCP, per §3. It is not an
+  incident source, so §6.0 and §11's source list are unchanged.
+- [2026-12-01] A recurring sweep re-entered every `escalated` run on every
+  tick (§5 step 1 allows it), paying for an investigate call that most likely
+  fails the gate the same way — and a triage post lists the same open incidents
+  daily. Chose to have `scan` skip escalated runs unless
+  `SCAN_RETRY_ESCALATED=1`; an explicit `phase-a <ref>` still retries, so §5's
+  re-entry rule holds for humans. Skips are counted in the sweep summary.
+- [2026-12-01] Added `tick` so a scheduler needs one command and no judgment
+  (§2.1): scan, then `phase-b --no-wait` for runs awaiting or in review, then
+  `report` for runs in `reporting`, each in a child process so one exit never
+  ends the pass; exit 1 only when a child crashed. Runs with no PR recorded
+  (a DRY_RUN phase A) are skipped rather than failed.
+- [2026-12-01] Review of the Slack/URL work: (a) source detection now reads
+  the URL *host* (`app.clickup.com`, `sentry.io`/`*.sentry.io`), so a look-alike
+  in a path or query string can't switch the source; (b) a Sentry link that
+  names an organization (`<org>.sentry.io`, `/organizations/<org>/`) other
+  than `SENTRY_ORG` is refused, since a short ID is unique only within its
+  org; (c) the run lock treats a PID-less lock younger than a minute as held
+  (its owner may be between mkdir and writing the PID) rather than stale.

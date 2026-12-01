@@ -1,0 +1,20 @@
+{
+  "ok": true,
+  "messages": [
+    {
+      "type": "message",
+      "ts": "3000000000.000009",
+      "text": "lunch anyone?"
+    },
+    {
+      "type": "message",
+      "ts": "3000000000.000008",
+      "text": ":warning: *Daily incident triage*\n\n*New*\n*1. Medium — <https://acme.sentry.io/issues/SHOP-4F2|SHOP-4F2>: checkout total crash*\n\n*Still open*\n*1. <https://acme.sentry.io/issues/SHOP-9AA/?referrer=slack|SHOP-9AA>* back above its average, and <https://acme.sentry.io/issues/SHOP-4F2|SHOP-4F2> again\n*2. <https://app.clickup.com/t/86d3p8vyr|ticket>* (see also <https://app.clickup.com/t//|broken> and <https://app.clickup.com/|home>)\n*3. <https://acme.sentry.io/issues/1234999/|numeric link>*\n\nLow items: <https://acme.sentry.io/issues/SHOP-LOW|SHOP-LOW>\nHeld back: <https://acme.sentry.io/issues/SHOP-OLD|SHOP-OLD>"
+    },
+    {
+      "type": "message",
+      "ts": "3000000000.000001",
+      "text": "*Daily incident triage* (yesterday) <https://acme.sentry.io/issues/SHOP-YDAY|SHOP-YDAY>"
+    }
+  ]
+}

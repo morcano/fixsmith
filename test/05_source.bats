@@ -21,17 +21,49 @@ teardown() { fixsmith_test_teardown; }
 @test "src_detect: ref auto-detection table" {
   [ "$(src_detect PROJ-123)" = sentry ]
   [ "$(src_detect SHOP-4F2)" = sentry ]
+  # project slugs with hyphens, as in the triage posts (SPEC §12)
+  [ "$(src_detect WEB-PRODUCTION-5DT)" = sentry ]
+  [ "$(src_detect api-production-27a)" = sentry ]
   [ "$(src_detect 86d3p8vyr)" = clickup ]
   [ "$(src_detect '#86d3p8vyr')" = clickup ]
   [ "$(src_detect 'https://app.clickup.com/t/86d3p8vyr')" = clickup ]
   run src_detect 'https://acme.sentry.io/issues/1234501/'
-  [ "$status" -ne 0 ] # sentry URLs are rejected: short IDs only (SPEC §12)
+  [ "$status" -ne 0 ] # numeric-id sentry URLs are rejected (SPEC §12)
+  # short-ID links, as the daily triage posts write them (SPEC §12)
+  [ "$(src_detect 'https://acme.sentry.io/issues/WEB-PRODUCTION-5DT')" = sentry ]
+  [ "$(src_detect 'https://sentry.io/organizations/acme/issues/SHOP-4F2/?project=1')" = sentry ]
   run src_detect 'not a ref!!'
+  [ "$status" -ne 0 ]
+}
+
+@test "source detection reads the URL host, never a look-alike in the query" {
+  [ "$(src_detect 'https://acme.sentry.io/issues/SHOP-4F2?referrer=https://app.clickup.com/t/86d3p8vyr')" = sentry ]
+  [ "$(src_external_id sentry 'https://acme.sentry.io/issues/SHOP-4F2?referrer=https://app.clickup.com/t/x')" = SHOP-4F2 ]
+  run src_detect 'https://evil.example/app.clickup.com/t/86d3p8vyr'
+  [ "$status" -ne 0 ]
+  run src_detect 'https://evil.example/?u=acme.sentry.io/issues/SHOP-4F2'
+  [ "$status" -ne 0 ]
+}
+
+@test "a Sentry link from another organization is refused when SENTRY_ORG is set" {
+  export SENTRY_ORG=acme
+  [ "$(src_external_id sentry 'https://acme.sentry.io/issues/SHOP-4F2')" = SHOP-4F2 ]
+  [ "$(src_external_id sentry 'https://sentry.io/organizations/acme/issues/SHOP-4F2/')" = SHOP-4F2 ]
+  [ "$(src_external_id sentry 'https://us.sentry.io/issues/SHOP-4F2/')" = SHOP-4F2 ] # no org named
+  run src_external_id sentry 'https://other.sentry.io/issues/SHOP-4F2'
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"organization 'other', not SENTRY_ORG 'acme'"* ]]
+  run src_external_id sentry 'https://sentry.io/organizations/other/issues/SHOP-4F2/'
   [ "$status" -ne 0 ]
 }
 
 @test "src_external_id and incident_key produce canonical §6.0 values" {
   [ "$(src_external_id sentry shop-4f2)" = SHOP-4F2 ]
+  # a short-ID URL and the bare short ID name the same incident key
+  [ "$(src_external_id sentry 'https://acme.sentry.io/issues/web-production-5dt/')" = WEB-PRODUCTION-5DT ]
+  [ "$(src_external_id sentry 'https://acme.sentry.io/issues/SHOP-4F2?referrer=slack#x')" = SHOP-4F2 ]
+  run src_external_id sentry 'https://acme.sentry.io/issues/1234501/'
+  [ "$status" -ne 0 ]
   [ "$(src_external_id clickup 'https://app.clickup.com/t/86d3p8vyr?comment=1')" = 86d3p8vyr ]
   [ "$(src_external_id clickup 'https://app.clickup.com/t/86d3p8vyr/')" = 86d3p8vyr ]
   [ "$(src_external_id clickup '#86d3p8vyr')" = 86d3p8vyr ]
@@ -73,6 +105,16 @@ EOF
 /issues/1234501/|$FIX/sentry_issue.json|0
 EOF
   out="$("$SENTRY_SH" 'https://acme.sentry.io/issues/1234501/')"
+  printf '%s' "$out" | jq -e '.key == "sentry-shop-4f2" and (.stack_traces | length) == 1'
+}
+
+@test "sentry adapter: short-ID issue URL (triage-post link) resolves via short-ID lookup" {
+  cat >"$FAKE_CURL_MAP" <<EOF
+/shortids/SHOP-4F2/|$FIX/sentry_shortid.json|0
+/issues/1234501/events/latest/|$FIX/sentry_event_latest.json|0
+/issues/1234501/|$FIX/sentry_issue.json|0
+EOF
+  out="$("$SENTRY_SH" 'https://acme.sentry.io/issues/shop-4f2/?referrer=slack')"
   printf '%s' "$out" | jq -e '.key == "sentry-shop-4f2" and (.stack_traces | length) == 1'
 }
 

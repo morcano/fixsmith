@@ -1,0 +1,15 @@
+{
+  "reviews": [],
+  "comments": [
+    {
+      "author": { "login": "coderabbitai" },
+      "createdAt": "2999-01-01T00:00:02Z",
+      "body": "> [!NOTE]\n> ## Review skipped\n>\n> Bot user detected.\n>\n> To trigger a single review, invoke the `@coderabbitai review` command."
+    },
+    {
+      "author": { "login": "fixsmith-bot" },
+      "createdAt": "2999-01-01T00:00:05Z",
+      "body": "@coderabbitai review"
+    }
+  ]
+}

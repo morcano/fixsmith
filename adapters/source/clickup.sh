@@ -38,7 +38,7 @@ main() {
     "$(printf '%s' "$task" | jq -r '.description // .text_content // ""')" \
     "$(printf '%s' "$comments" | jq -r '[.comments[]?.comment_text // ""] | join("\n")')")"
   sentry_links="$(printf '%s' "$text" |
-    grep -Eo 'https?://[A-Za-z0-9.-]*sentry\.io/[A-Za-z0-9/._-]*issues/[0-9]+' | sort -u || true)"
+    grep -Eo 'https?://[A-Za-z0-9.-]*sentry\.io/[A-Za-z0-9/._-]*issues/([0-9]+|[A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9]+)' | sort -u || true)"
 
   traces='[]'
   if [ -n "$sentry_links" ]; then

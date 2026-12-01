@@ -1,0 +1,15 @@
+{
+  "reviews": [],
+  "comments": [
+    {
+      "author": { "login": "coderabbitai" },
+      "createdAt": "2999-01-01T00:00:03Z",
+      "body": "<!-- This is an auto-generated reply by CodeRabbit -->\n<details>\n<summary>✅ Actions performed</summary>\n\nReview triggered.\n\n</details>"
+    },
+    {
+      "author": { "login": "coderabbitai" },
+      "createdAt": "2999-01-01T00:00:04Z",
+      "body": "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->\n\n> [!NOTE]\n> Currently processing new changes in this PR. This may take a few minutes, please wait..."
+    }
+  ]
+}

@@ -8,6 +8,18 @@ All notable changes to fixsmith are documented here. The format follows
 
 ### Added
 
+- **`pipeline.sh tick`** — one scheduler pass: scan, `phase-b --no-wait` for
+  runs in review, report for finished ones. Built for a Claude desktop
+  scheduled task (prompt in `examples/scheduled-task.md`) or cron.
+- **`phase-b --no-wait`** — check for a CodeRabbit review once instead of
+  blocking for `REVIEW_TIMEOUT_MIN`; the deadline counts from the last push.
+- **Optional Slack triage source** — `SCAN_SOURCE=slack` scans the incident
+  links in the newest triage post in `SLACK_TRIAGE_CHANNEL`, in post order
+  (`adapters/source/slack.sh`, all settings in `.env`).
+- **Per-incident run lock** (`state/<key>/.lock`) so overlapping runs skip
+  instead of colliding; stale locks are taken over.
+- `scan` skips runs that already escalated unless `SCAN_RETRY_ESCALATED=1`.
+
 - **`pipeline.sh scan` (v1.1)** — bounded discovery sweep: lists Sentry
   issues matching `SCAN_QUERY` (default `is:unresolved`, newest first,
   capped by `SCAN_MAX_PER_SWEEP`) and runs phase A for each; escalations
@@ -15,6 +27,22 @@ All notable changes to fixsmith are documented here. The format follows
   sweep ends by listing runs pending phase B for schedulers (cron / a
   Claude Code loop). `adapters/source/sentry.sh --list` provides the issue
   listing (endpoint verified 2026-07-15).
+
+### Fixed
+
+- Sentry short IDs whose project slug contains hyphens
+  (`WEB-PRODUCTION-5DT`) are auto-detected; they previously needed
+  `--source sentry`.
+- Sentry issue links in short-ID form (`…sentry.io/issues/PROJ-4F2`, as the
+  daily triage posts write them) are accepted as refs, by the sentry adapter,
+  and by the clickup adapter's link enrichment. Numeric-id links are still
+  rejected as refs.
+- Phase B no longer treats CodeRabbit's "Review triggered" ack, its "review in
+  progress" placeholder or a rate-limit notice as a finished review.
+- Phase B triage no longer sees inline comments whose review thread is already
+  resolved, which re-queued fixed findings into the next round.
+- `cc` reads `.structured_output` when `--json-schema` is in effect, falling
+  back to `.result`.
 
 ## [0.1.0] — 2026-07-15
 

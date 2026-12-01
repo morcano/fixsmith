@@ -1,0 +1,35 @@
+[
+  {
+    "id": 901,
+    "path": "app.txt",
+    "line": 5,
+    "original_line": 5,
+    "in_reply_to_id": null,
+    "user": {
+      "login": "coderabbitai[bot]"
+    },
+    "body": "_⚠️ Potential issue_\n\n**Guard against a missing total.**\n\n<details>\n<summary>🤖 Prompt for AI Agents</summary>\nIn app.txt around line 5, add a null guard before reading total.\n</details>"
+  },
+  {
+    "id": 902,
+    "path": "app.txt",
+    "line": 9,
+    "original_line": 9,
+    "in_reply_to_id": null,
+    "user": {
+      "login": "human-reviewer"
+    },
+    "body": "looks fine to me"
+  },
+  {
+    "id": 800,
+    "path": "old.txt",
+    "line": 1,
+    "original_line": 1,
+    "in_reply_to_id": null,
+    "user": {
+      "login": "coderabbitai[bot]"
+    },
+    "body": "resolved in an earlier round\n\n✅ Addressed in commit abc1234"
+  }
+]
