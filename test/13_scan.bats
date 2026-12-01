@@ -220,3 +220,83 @@ EOF2
   [ "$status" -eq 0 ]
   [ "$(rr_get '.status')" = "awaiting_review" ]
 }
+
+# --- replies in the triage thread (SLACK_TRIAGE_REPLY=1) ----------------------
+
+seed_run() { # <key> <status> <jq-edit>
+  mkdir -p "$STATE_ROOT/$1"
+  jq --arg k "$1" '.key = $k' "$FIX/incident_sentry.json" >"$STATE_ROOT/$1/incident.json"
+  rr_init "$1" "$STATE_ROOT/$1/incident.json"
+  rr_set '.status' "$2"
+  rr__update "$3"
+}
+
+reply_setup() {
+  slack_setup
+  export SLACK_TRIAGE_REPLY=1 SLACK_TRIAGE_CHANNEL=C0FAKE
+  printf 'chat.postMessage|%s|0\n' "$FIX/slack_post_ok.json" >>"$FAKE_CURL_MAP"
+}
+
+@test "triage-thread reply announces a skipped incident once, in the post's thread" {
+  reply_setup
+  export DRY_RUN=0 SCAN_MAX_PER_SWEEP=1
+  seed_run sentry-shop-4f2 escalated \
+    '.escalation = {reason: "phase A gate failed: risk flags: payments", at: "2999-01-01T00:00:00Z"} | .incident.external_id = "SHOP-4F2" | .incident.url = "https://acme.sentry.io/issues/SHOP-4F2"'
+  run "$PIPELINE" scan --source slack
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"posted 1 update(s) to the triage thread"* ]]
+  grep -F 'chat.postMessage' "$TEST_TMP/curl.log" | grep -Fq '"thread_ts":"3000000000.000008"'
+  grep -F 'chat.postMessage' "$TEST_TMP/curl.log" | grep -Fq 'SHOP-4F2> — skipped: phase A gate failed: risk flags: payments'
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.notify.slack')" = "escalated:2999-01-01T00:00:00Z" ]
+  # the next sweep re-reads the same post but has nothing new to say
+  : >"$TEST_TMP/curl.log"
+  run "$PIPELINE" scan --source slack
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"nothing new to post to the triage thread"* ]]
+  ! grep -Fq 'chat.postMessage' "$TEST_TMP/curl.log"
+}
+
+@test "triage-thread notice covers an opened PR and a finished review" {
+  seed_run sentry-shop-4f2 awaiting_review \
+    '.pr = {number: 42, url: "https://github.com/acme/shop/pull/42"} | .incident.external_id = "SHOP-4F2"'
+  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
+  [[ "$out" == "pr:https://github.com/acme/shop/pull/42"$'\t'*"draft PR opened: https://github.com/acme/shop/pull/42" ]]
+  rr_set '.status' 'done'
+  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
+  [[ "$out" == "done:"*"review loop finished"* ]]
+  rr_set '.status' 'phase_a'
+  [ -z "$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")" ]
+}
+
+@test "triage-thread reply is off by default and only logged under DRY_RUN" {
+  slack_setup
+  printf 'chat.postMessage|%s|0\n' "$FIX/slack_post_ok.json" >>"$FAKE_CURL_MAP"
+  export SCAN_MAX_PER_SWEEP=1
+  seed_run sentry-shop-4f2 escalated '.escalation = {reason: "gate failed", at: "2999-01-01T00:00:00Z"}'
+  run "$PIPELINE" scan --source slack
+  [ "$status" -eq 0 ]
+  ! grep -Fq 'chat.postMessage' "$TEST_TMP/curl.log"
+  export SLACK_TRIAGE_REPLY=1 # DRY_RUN=1 from the test setup
+  run "$PIPELINE" scan --source slack
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"DRY_RUN: curl -X POST"*"chat.postMessage"* ]]
+  ! grep -Fq 'chat.postMessage' "$TEST_TMP/curl.log"
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.notify.slack // ""')" = "" ]
+}
+
+@test "a failed triage-thread reply warns without failing the sweep" {
+  reply_setup
+  export DRY_RUN=0 SCAN_MAX_PER_SWEEP=1
+  cat >"$FAKE_CURL_MAP" <<EOF2
+conversations.history|$FIX/slack_history.json|0
+chat.postMessage|$FIX/slack_error.json|0
+EOF2
+  seed_run sentry-shop-4f2 escalated '.escalation = {reason: "gate failed", at: "2999-01-01T00:00:00Z"}'
+  run "$PIPELINE" scan --source slack
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"posting the summary to the triage thread failed"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.notify.slack // ""')" = "" ]
+}

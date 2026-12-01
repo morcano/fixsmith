@@ -234,6 +234,14 @@ the sweep (set `SCAN_RETRY_ESCALATED=1`, or run `phase-a <ref>` by hand).
   | `SLACK_TRIAGE_LOOKBACK_HOURS` | only posts this recent count (default 24) |
   | `SLACK_TRIAGE_MATCH` | optional regex the post must match, e.g. `daily triage` |
   | `SLACK_TRIAGE_STOP_AT` | optional regex: ignore links after it, e.g. `Low items\|Held back` |
+  | `SLACK_TRIAGE_REPLY` | `1` = reply in the triage post's thread (needs `chat:write`) |
+
+  With `SLACK_TRIAGE_REPLY=1`, each sweep posts one threaded reply under the
+  triage post listing what changed for its incidents: a draft PR opened, an
+  incident skipped (with the escalation reason), or a review loop finished.
+  Each incident is announced once per outcome, and nothing is posted when
+  nothing changed. Outcomes reached later in a tick (a review finishing) are
+  posted by the next sweep that still sees the post within the lookback.
 
 Both are capped by `SCAN_MAX_PER_SWEEP`.
 
