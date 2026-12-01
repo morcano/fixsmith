@@ -83,7 +83,8 @@ sentry-autopilot/
 │   └── write_report.md        # fills templates/report.html from run.json
 ├── adapters/source/
 │   ├── sentry.sh              # issue + latest event by short ID → incident.json
-│   └── clickup.sh             # task + comments; extracts embedded Sentry links
+│   ├── clickup.sh             # task + comments; extracts embedded Sentry links
+│   └── slack.sh               # optional, scan only: links in a triage post
 ├── adapters/tracker/
 │   ├── clickup.sh             # create_ticket / update_ticket / attach_file (curl)
 │   ├── github_issues.sh       # optional alternative
@@ -118,6 +119,9 @@ sentry-autopilot/
 ./bin/pipeline.sh scan            # v1.1: list matching Sentry issues
                                   # (SCAN_QUERY, capped by SCAN_MAX_PER_SWEEP)
                                   # → phase-a each; prints pending phase-b refs
+                                  # SCAN_SOURCE=slack: links in a triage post
+./bin/pipeline.sh tick            # scheduler pass: scan → phase-b --no-wait
+                                  # → report (§12)
 ```
 
 `<ref>` is a Sentry short ID (`PROJ-123`) or a ClickUp task URL/ID; the source is
@@ -394,7 +398,10 @@ PROFILE=profiles/generic.env
 BASE_BRANCH=main  BRANCH_PREFIX=fix/  PR_TITLE_PREFIX=
 VERIFY_CMD=                 # optional second-opinion hook (local reviewer CLI)
 CONF_THRESHOLD=0.8  MAX_ROUNDS=3
-SCAN_QUERY="is:unresolved"  SCAN_MAX_PER_SWEEP=5   # pipeline.sh scan (v1.1)
+SCAN_SOURCE=sentry  SCAN_QUERY="is:unresolved"  SCAN_MAX_PER_SWEEP=5   # scan (v1.1)
+SCAN_RETRY_ESCALATED=0
+SLACK_BOT_TOKEN= SLACK_TRIAGE_CHANNEL= SLACK_TRIAGE_LOOKBACK_HOURS=24   # optional
+SLACK_TRIAGE_MATCH= SLACK_TRIAGE_STOP_AT=
 REVIEW_TIMEOUT_MIN=30  POLL_INTERVAL_SEC=60  CALL_TIMEOUT=15m
 BUDGET_USD_PER_CALL=0     BUDGET_USD_PER_RUN=0     MODEL=sonnet   # 0 = no cap; see §7
 PROTECTED_PATHS="app/Billing/** database/migrations/** app/Auth/**"
@@ -550,7 +557,7 @@ Append entries here instead of silently deviating from the spec. Format:
 - [2026-12-01] `src_detect` recognised a Sentry short ID only as
   `<slug>-<suffix>` with no hyphen inside the slug, but Sentry derives the
   prefix from the project slug, which may contain hyphens
-  (`THRIVE-PRODUCTION-5DT`). Every ID in the triage posts therefore failed
+  (`WEB-PRODUCTION-5DT`). Every ID from such a project therefore failed
   auto-detection and needed `--source sentry`. Widened the shape to allow
   hyphens in the prefix; the last hyphen still separates the suffix.
   The same short-ID link form is now accepted by the sentry adapter (resolved
@@ -573,3 +580,24 @@ Append entries here instead of silently deviating from the spec. Format:
   run. A held lock is a clean skip (exit 0); a lock whose PID is dead is taken
   over with a WARN. The lock is the one thing under `state/` the pipeline
   removes: it is coordination, not run history.
+- [2026-12-01] Teams that already rank incidents in a daily Slack post wanted
+  the pipeline to work from that ranking rather than a Sentry query. Added an
+  optional `slack` scan source. Chosen shape, to stay org-agnostic and keep
+  judgment out of discovery: it is discovery-only (refs, never incident.json),
+  it harvests links rather than parsing any post format — Sentry short-ID
+  issue URLs and ClickUp task URLs, deduped, in post order — and every
+  org-specific choice (channel, which post, where to stop reading) is a
+  `SLACK_TRIAGE_*` setting. Numeric-id Sentry links are skipped for the same
+  two-keys reason as refs. REST + token, not MCP, per §3. It is not an
+  incident source, so §6.0 and §11's source list are unchanged.
+- [2026-12-01] A recurring sweep re-entered every `escalated` run on every
+  tick (§5 step 1 allows it), paying for an investigate call that most likely
+  fails the gate the same way — and a triage post lists the same open incidents
+  daily. Chose to have `scan` skip escalated runs unless
+  `SCAN_RETRY_ESCALATED=1`; an explicit `phase-a <ref>` still retries, so §5's
+  re-entry rule holds for humans. Skips are counted in the sweep summary.
+- [2026-12-01] Added `tick` so a scheduler needs one command and no judgment
+  (§2.1): scan, then `phase-b --no-wait` for runs awaiting or in review, then
+  `report` for runs in `reporting`, each in a child process so one exit never
+  ends the pass; exit 1 only when a child crashed. Runs with no PR recorded
+  (a DRY_RUN phase A) are skipped rather than failed.

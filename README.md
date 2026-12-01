@@ -112,7 +112,9 @@ meanwhile; it finishes in seconds.)
 | `pipeline.sh report <ref>`     | render + deliver the HTML report                         |
 | `pipeline.sh status <ref>`     | print the run-record summary                             |
 | `pipeline.sh reset <ref>`      | unstick a run stranded mid-flight by a crash: mark it escalated so phase A can retry it (refuses `awaiting_review`/`done`) |
-| `pipeline.sh scan`             | discovery sweep: list matching Sentry issues → phase A each (bounded) |
+| `pipeline.sh phase-b <ref> --no-wait` | check for a review once instead of polling (for schedulers) |
+| `pipeline.sh scan`             | discovery sweep: Sentry query or a Slack triage post → phase A each (bounded) |
+| `pipeline.sh tick`             | one scheduled pass: scan → `phase-b --no-wait` for open reviews → report finished ones |
 
 `phase-a` and `phase-b` are split on purpose: CodeRabbit reviews
 asynchronously in CI, so phase B can be started later — manually or from a
@@ -198,36 +200,66 @@ A run stranded at an in-flight status by a crash (`phase_a`, `resolving`,
 `reporting`) is unstuck with `./bin/pipeline.sh reset <ref>`: it marks the
 run escalated so phase A can retry it, and never deletes state.
 
-## Continuous operation — scan + a scheduler
+## Continuous operation — tick + a scheduler
 
-`pipeline.sh scan` discovers incidents itself: it lists Sentry issues
-matching `SCAN_QUERY` (default `is:unresolved`), newest first, capped at
-`SCAN_MAX_PER_SWEEP` (default 5), and runs phase A for each. Idempotency
-makes re-sweeping safe and cheap — anything with an existing run record,
-branch, PR, or tagged ticket exits immediately without spending budget.
-Escalations are per-incident outcomes and don't stop a sweep; the sweep ends
-by listing runs that are waiting on review (`pending review → …phase-b <ref>`)
-so a scheduler knows what to do next. Exit 1 only when a hard failure occurred.
+`pipeline.sh tick` is one complete pass, built for schedulers:
 
-Drive it with cron inside WSL (no Claude Code session needed — the pipeline
-invokes `claude -p` headless itself):
+1. **scan** — discover incidents (see sources below) and run phase A for each;
+2. **phase-b --no-wait** for every run waiting on review — it checks
+   CodeRabbit once and, when no review has landed yet, leaves the run for the
+   next tick (`REVIEW_TIMEOUT_MIN` is then counted from the last push);
+3. **report** for every run whose review loop finished.
+
+Every step is a child process, so one escalation or crash never stops the
+pass. A per-incident lock (`state/<key>/.lock`) makes overlapping ticks
+harmless: a key already being worked on is skipped, and a lock left by a
+killed process is taken over. Runs that already escalated are not retried by
+the sweep (set `SCAN_RETRY_ESCALATED=1`, or run `phase-a <ref>` by hand).
+
+### Scan sources (`SCAN_SOURCE`)
+
+- `sentry` (default) — Sentry issues matching `SCAN_QUERY` in
+  `SENTRY_PROJECT`, newest first.
+- `slack` — optional: the incident links in the newest **triage post** in a
+  Slack channel, in the order the post lists them. Use it when your team
+  already writes a daily "what's broken" post (by hand, a bot, or a scheduled
+  Claude task). The adapter only harvests links — Sentry issue links in
+  short-ID form (`…/issues/PROJ-4F2`) and ClickUp task links — so it works
+  with any post format. Configure it entirely in `.env`:
+
+  | Variable | Meaning |
+  |---|---|
+  | `SLACK_BOT_TOKEN` | token with `channels:history` (`groups:history` for private channels) |
+  | `SLACK_TRIAGE_CHANNEL` | channel id, e.g. `C0123ABCD` |
+  | `SLACK_TRIAGE_LOOKBACK_HOURS` | only posts this recent count (default 24) |
+  | `SLACK_TRIAGE_MATCH` | optional regex the post must match, e.g. `daily triage` |
+  | `SLACK_TRIAGE_STOP_AT` | optional regex: ignore links after it, e.g. `Low items\|Held back` |
+
+Both are capped by `SCAN_MAX_PER_SWEEP`.
+
+### Running it from the Claude desktop app (scheduled task)
+
+On the machine that will run it: clone fixsmith and the target repo side by
+side, fill in `.env`, and check `./install.sh` is green — `claude` and `gh`
+must be signed in, and macOS needs Homebrew `bash` (≥ 4) and `coreutils`.
+Then create a scheduled task in the Claude app, with this folder as its
+working folder, using the prompt in
+[`examples/scheduled-task.md`](examples/scheduled-task.md). A model call can
+take up to `CALL_TIMEOUT`, so keep `SCAN_MAX_PER_SWEEP` small (1–2) for
+frequent ticks; the prompt starts `tick` in the background and waits for it.
+
+### Running it from cron
+
+No Claude session is needed — the pipeline invokes `claude -p` itself:
 
 ```
-*/30 * * * * cd /path/to/fixsmith && ./bin/pipeline.sh scan >> state/scan.log 2>&1
+*/30 * * * * cd /path/to/fixsmith && ./bin/pipeline.sh tick >> state/tick.log 2>&1
 ```
 
-…or with a Claude Code `/loop` when you want a narrated, supervised sweep:
-
-```
-/loop 30m run `./bin/pipeline.sh scan`, then run `phase-b <ref>` for each pending-review
-ref it lists; summarize new PRs and escalations; stop the loop if anything escalates
-```
-
-**Before scheduling anything:** run one sweep as `DRY_RUN=1 ./bin/pipeline.sh
-scan` with a small `SCAN_MAX_PER_SWEEP` and read the output. Every new
+**Before scheduling anything:** run one pass as `DRY_RUN=1 ./bin/pipeline.sh
+tick` with a small `SCAN_MAX_PER_SWEEP` and read the output. Every new
 incident can spend up to `BUDGET_USD_PER_RUN`, and every gate-fail files a
-tracker ticket — on a noisy Sentry project the first sweep is the expensive
-and chatty one.
+tracker ticket — the first sweep is the expensive and chatty one.
 
 ## Manual real-mode checklist — phase A
 
@@ -293,12 +325,14 @@ aborts runs that cost you nothing.
 bin/pipeline.sh        entry point — all control flow and side effects
 bin/lib.sh             helpers: cc() wrapper, run-record IO, worktrees, gh
 prompts/               judgment prompts (JSON-only output contracts)
-adapters/source/       sentry.sh, clickup.sh → incident.json (SPEC §6.0)
+adapters/source/       sentry.sh, clickup.sh → incident.json (SPEC §6.0);
+                       slack.sh → refs from a triage post (scan only)
 adapters/tracker/      clickup.sh, github_issues.sh (stub), none.sh
 config/risk-flags.md   stop list injected into every judgment call
 templates/             report.html, settings.hooks.json (deny-hook)
 profiles/              TEST_CMD/LINT_CMD presets (generic, laravel)
 examples/demo.sh       zero-config DRY_RUN walkthrough
+examples/scheduled-task.md  prompt for a Claude desktop scheduled task
 test/                  bats suite + fake claude/gh/curl shims + fixtures
 ```
 

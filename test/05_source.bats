@@ -22,15 +22,15 @@ teardown() { fixsmith_test_teardown; }
   [ "$(src_detect PROJ-123)" = sentry ]
   [ "$(src_detect SHOP-4F2)" = sentry ]
   # project slugs with hyphens, as in the triage posts (SPEC §12)
-  [ "$(src_detect THRIVE-PRODUCTION-5DT)" = sentry ]
-  [ "$(src_detect leadsnap-production-27a)" = sentry ]
+  [ "$(src_detect WEB-PRODUCTION-5DT)" = sentry ]
+  [ "$(src_detect api-production-27a)" = sentry ]
   [ "$(src_detect 86d3p8vyr)" = clickup ]
   [ "$(src_detect '#86d3p8vyr')" = clickup ]
   [ "$(src_detect 'https://app.clickup.com/t/86d3p8vyr')" = clickup ]
   run src_detect 'https://acme.sentry.io/issues/1234501/'
   [ "$status" -ne 0 ] # numeric-id sentry URLs are rejected (SPEC §12)
   # short-ID links, as the daily triage posts write them (SPEC §12)
-  [ "$(src_detect 'https://acme-9b.sentry.io/issues/THRIVE-PRODUCTION-5DT')" = sentry ]
+  [ "$(src_detect 'https://acme.sentry.io/issues/WEB-PRODUCTION-5DT')" = sentry ]
   [ "$(src_detect 'https://sentry.io/organizations/acme/issues/SHOP-4F2/?project=1')" = sentry ]
   run src_detect 'not a ref!!'
   [ "$status" -ne 0 ]
@@ -39,7 +39,7 @@ teardown() { fixsmith_test_teardown; }
 @test "src_external_id and incident_key produce canonical §6.0 values" {
   [ "$(src_external_id sentry shop-4f2)" = SHOP-4F2 ]
   # a short-ID URL and the bare short ID name the same incident key
-  [ "$(src_external_id sentry 'https://acme-9b.sentry.io/issues/thrive-production-5dt/')" = THRIVE-PRODUCTION-5DT ]
+  [ "$(src_external_id sentry 'https://acme.sentry.io/issues/web-production-5dt/')" = WEB-PRODUCTION-5DT ]
   [ "$(src_external_id sentry 'https://acme.sentry.io/issues/SHOP-4F2?referrer=slack#x')" = SHOP-4F2 ]
   run src_external_id sentry 'https://acme.sentry.io/issues/1234501/'
   [ "$status" -ne 0 ]
@@ -93,7 +93,7 @@ EOF
 /issues/1234501/events/latest/|$FIX/sentry_event_latest.json|0
 /issues/1234501/|$FIX/sentry_issue.json|0
 EOF
-  out="$("$SENTRY_SH" 'https://acme-9b.sentry.io/issues/shop-4f2/?referrer=slack')"
+  out="$("$SENTRY_SH" 'https://acme.sentry.io/issues/shop-4f2/?referrer=slack')"
   printf '%s' "$out" | jq -e '.key == "sentry-shop-4f2" and (.stack_traces | length) == 1'
 }
 

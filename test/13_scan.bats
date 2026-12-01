@@ -65,7 +65,7 @@ EOF
   [ -f "$STATE_ROOT/sentry-shop-4f2/run.json" ]
   [ ! -e "$STATE_ROOT/sentry-shop-9aa" ]
   # a full batch means truncation — it must not be reported as a match total
-  [[ "$output" == *"taking the 1 newest issue(s)"* ]]
+  [[ "$output" == *"taking the first 1 issue(s)"* ]]
   [[ "$output" == *"SCAN_MAX_PER_SWEEP=1 reached, more may match"* ]]
   [[ "$output" != *"1 issue(s) matched"* ]]
 }
@@ -127,11 +127,96 @@ EOF
   [[ "$output" == *"nothing to do"* ]]
 }
 
-@test "scan rejects a ref argument and non-sentry sources" {
+@test "scan rejects a ref argument and sources it cannot list" {
   run "$PIPELINE" scan SHOP-4F2
   [ "$status" -eq 1 ]
   [[ "$output" == *"scan takes no <ref>"* ]]
   run "$PIPELINE" scan --source clickup
   [ "$status" -eq 1 ]
-  [[ "$output" == *"only sentry is supported"* ]]
+  [[ "$output" == *"unsupported source 'clickup'"* ]]
+}
+
+# --- slack triage-post source -----------------------------------------------
+
+slack_setup() {
+  export SLACK_BOT_TOKEN=xoxb-fake SLACK_TRIAGE_CHANNEL=C0FAKE
+  cat >"$FAKE_CURL_MAP" <<EOF2
+conversations.history|$FIX/slack_history.json|0
+/shortids/SHOP-4F2/|$FIX/sentry_shortid.json|0
+/issues/1234501/events/latest/|$FIX/sentry_event_latest.json|0
+/issues/1234501/|$FIX/sentry_issue.json|0
+EOF2
+}
+
+@test "slack adapter lists the newest triage post's links in order, deduped" {
+  slack_setup
+  out="$("$BATS_TEST_DIRNAME/../adapters/source/slack.sh" --list 10)"
+  # newest post with links wins; numeric sentry ids are skipped; order kept
+  printf '%s' "$out" | jq -e '. == [
+    "https://acme.sentry.io/issues/SHOP-4F2",
+    "https://acme.sentry.io/issues/SHOP-9AA/?referrer=slack",
+    "https://app.clickup.com/t/86d3p8vyr",
+    "https://acme.sentry.io/issues/SHOP-LOW",
+    "https://acme.sentry.io/issues/SHOP-OLD"]'
+  grep -Fq 'channel=C0FAKE' "$TEST_TMP/curl.log"
+  grep -Fq 'Bearer xoxb-fake' "$TEST_TMP/curl.log"
+}
+
+@test "slack adapter honors SLACK_TRIAGE_STOP_AT and SLACK_TRIAGE_MATCH" {
+  slack_setup
+  export SLACK_TRIAGE_STOP_AT='Low items|Held back'
+  out="$("$BATS_TEST_DIRNAME/../adapters/source/slack.sh" --list 10)"
+  printf '%s' "$out" | jq -e 'length == 3 and (map(test("SHOP-LOW|SHOP-OLD")) | any | not)'
+  export SLACK_TRIAGE_MATCH='no post says this'
+  out="$("$BATS_TEST_DIRNAME/../adapters/source/slack.sh" --list 10)"
+  [ "$out" = "[]" ]
+}
+
+@test "slack adapter surfaces a Slack API error" {
+  slack_setup
+  cat >"$FAKE_CURL_MAP" <<EOF2
+conversations.history|$FIX/slack_error.json|0
+EOF2
+  run "$BATS_TEST_DIRNAME/../adapters/source/slack.sh" --list 5
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not_in_channel"* ]]
+}
+
+@test "scan --source slack runs phase-a on the post's links up to the cap" {
+  slack_setup
+  export SCAN_MAX_PER_SWEEP=1
+  run "$PIPELINE" scan --source slack
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+  [ ! -e "$STATE_ROOT/sentry-shop-9aa" ]
+  [[ "$output" == *"the triage post in C0FAKE"* ]]
+}
+
+@test "SCAN_SOURCE=slack makes slack the default scan source" {
+  slack_setup
+  export SCAN_SOURCE=slack SCAN_MAX_PER_SWEEP=1
+  run "$PIPELINE" scan
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"the triage post in C0FAKE"* ]]
+}
+
+@test "scan skips runs that already escalated unless SCAN_RETRY_ESCALATED=1" {
+  slack_setup
+  export SCAN_MAX_PER_SWEEP=1
+  mkdir -p "$STATE_ROOT/sentry-shop-4f2"
+  cp "$FIX/incident_sentry.json" "$STATE_ROOT/sentry-shop-4f2/incident.json"
+  rr_init sentry-shop-4f2 "$STATE_ROOT/sentry-shop-4f2/incident.json"
+  rr_set '.status' 'escalated'
+  rr_set '.escalation' '{"reason": "phase A gate failed: risk flags: payments", "at": "2999-01-01T00:00:00Z"}'
+  run "$PIPELINE" scan --source slack
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"already escalated (phase A gate failed"* ]]
+  [[ "$output" == *"skipped (escalated earlier): 1"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.budget.calls')" = "0" ] # no model call spent on it
+
+  SCAN_RETRY_ESCALATED=1 run "$PIPELINE" scan --source slack
+  [ "$status" -eq 0 ]
+  [ "$(rr_get '.status')" = "awaiting_review" ]
 }

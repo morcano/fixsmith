@@ -8,6 +8,18 @@ All notable changes to fixsmith are documented here. The format follows
 
 ### Added
 
+- **`pipeline.sh tick`** — one scheduler pass: scan, `phase-b --no-wait` for
+  runs in review, report for finished ones. Built for a Claude desktop
+  scheduled task (prompt in `examples/scheduled-task.md`) or cron.
+- **`phase-b --no-wait`** — check for a CodeRabbit review once instead of
+  blocking for `REVIEW_TIMEOUT_MIN`; the deadline counts from the last push.
+- **Optional Slack triage source** — `SCAN_SOURCE=slack` scans the incident
+  links in the newest triage post in `SLACK_TRIAGE_CHANNEL`, in post order
+  (`adapters/source/slack.sh`, all settings in `.env`).
+- **Per-incident run lock** (`state/<key>/.lock`) so overlapping runs skip
+  instead of colliding; stale locks are taken over.
+- `scan` skips runs that already escalated unless `SCAN_RETRY_ESCALATED=1`.
+
 - **`pipeline.sh scan` (v1.1)** — bounded discovery sweep: lists Sentry
   issues matching `SCAN_QUERY` (default `is:unresolved`, newest first,
   capped by `SCAN_MAX_PER_SWEEP`) and runs phase A for each; escalations
@@ -19,7 +31,7 @@ All notable changes to fixsmith are documented here. The format follows
 ### Fixed
 
 - Sentry short IDs whose project slug contains hyphens
-  (`THRIVE-PRODUCTION-5DT`) are auto-detected; they previously needed
+  (`WEB-PRODUCTION-5DT`) are auto-detected; they previously needed
   `--source sentry`.
 - Sentry issue links in short-ID form (`…sentry.io/issues/PROJ-4F2`, as the
   daily triage posts write them) are accepted as refs, by the sentry adapter,

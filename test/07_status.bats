@@ -25,7 +25,7 @@ teardown() { fixsmith_test_teardown; }
   mkdir -p "$STATE_ROOT/sentry-shop-4f2"
   cp "$FIX/incident_sentry.json" "$STATE_ROOT/sentry-shop-4f2/incident.json"
   rr_init sentry-shop-4f2 "$STATE_ROOT/sentry-shop-4f2/incident.json"
-  run "$PIPELINE" status 'https://acme-9b.sentry.io/issues/SHOP-4F2'
+  run "$PIPELINE" status 'https://acme.sentry.io/issues/SHOP-4F2'
   [ "$status" -eq 0 ]
   [[ "$output" == *"key:      sentry-shop-4f2"* ]]
 }

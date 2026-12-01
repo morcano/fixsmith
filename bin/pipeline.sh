@@ -9,12 +9,16 @@ source "$BIN_DIR/lib.sh"
 usage() {
   cat >&2 <<'EOF'
 usage: pipeline.sh <run | phase-a | phase-b | report | status | reset> <ref> [--source sentry|clickup]
-       pipeline.sh scan [--source sentry]
+       pipeline.sh phase-b <ref> --no-wait
+       pipeline.sh scan [--source sentry|slack]
+       pipeline.sh tick                 # scan + phase-b --no-wait + report, for schedulers
 
 <ref> is a Sentry short ID (PROJ-123) or a ClickUp task URL/ID; the source is
 auto-detected by shape (--source overrides, e.g. for ClickUp custom task IDs).
-scan discovers incidents itself (SCAN_QUERY, capped by SCAN_MAX_PER_SWEEP)
-and runs phase-a for each.
+scan discovers incidents itself (sentry: SCAN_QUERY; slack: the links in the
+newest triage post in SLACK_TRIAGE_CHANNEL), capped by SCAN_MAX_PER_SWEEP,
+and runs phase-a for each. phase-b --no-wait checks for a review once instead
+of polling, for scheduled runs.
 
 reset unsticks a run stranded mid-flight by a crash (status phase_a, resolving
 or reporting): it marks the run escalated so phase-a will retry it, keeping the
@@ -539,17 +543,37 @@ scan_report_pending() {
 # legitimately exits on idempotent skips and escalations). Escalations are
 # controlled outcomes and do not fail the sweep; hard failures are logged,
 # the sweep continues, and the sweep exits 1 at the end (SPEC §12).
+#
+# Sources: sentry (SCAN_QUERY over SENTRY_PROJECT) or slack (the incident links
+# in the newest triage post in SLACK_TRIAGE_CHANNEL, in the post's order; refs
+# are URLs, so phase-a routes each to its own source adapter).
+#
+# Runs that already escalated are skipped unless SCAN_RETRY_ESCALATED=1: a
+# recurring sweep would otherwise re-investigate every escalated incident on
+# every tick — a paid call each time, for a gate that will most likely fail the
+# same way. An explicit `phase-a <ref>` still retries them (SPEC §12).
 cmd_scan() {
-  local src="${1:-sentry}"
-  [ "$src" = "sentry" ] || die "scan: only sentry is supported in v1.1 (got: $src)"
-  require_env SENTRY_ORG SENTRY_PROJECT SENTRY_AUTH_TOKEN
-  local query="${SCAN_QUERY:-is:unresolved}" cap="${SCAN_MAX_PER_SWEEP:-5}" refs_json
-  refs_json="$("$(fixsmith_root)/adapters/source/sentry.sh" --list "$query" "$cap")" ||
-    die "scan: listing issues failed"
+  local src="${1:-sentry}" cap="${SCAN_MAX_PER_SWEEP:-5}" refs_json what
+  case "$src" in
+    sentry)
+      require_env SENTRY_ORG SENTRY_PROJECT SENTRY_AUTH_TOKEN
+      local query="${SCAN_QUERY:-is:unresolved}"
+      what="query '$query'"
+      refs_json="$("$(fixsmith_root)/adapters/source/sentry.sh" --list "$query" "$cap")" ||
+        die "scan: listing issues failed"
+      ;;
+    slack)
+      require_env SLACK_BOT_TOKEN SLACK_TRIAGE_CHANNEL
+      what="the triage post in $SLACK_TRIAGE_CHANNEL"
+      refs_json="$("$(fixsmith_root)/adapters/source/slack.sh" --list "$cap")" ||
+        die "scan: reading the triage post failed"
+      ;;
+    *) die "scan: unsupported source '$src' (sentry|slack)" ;;
+  esac
   local -a refs
   mapfile -t refs < <(printf '%s' "$refs_json" | jq -r '.[]')
   if [ "${#refs[@]}" -eq 0 ]; then
-    log "scan: no issues matched query '$query' — nothing to do"
+    log "scan: no issues matched $what — nothing to do"
     return 0
   fi
   # The adapter asks the source for at most $cap refs, so a full batch means the
@@ -557,15 +581,27 @@ cmd_scan() {
   # "N matched" there reads as a total and hid a 500-issue backlog behind a
   # constant "5 issue(s) matched". Only a short batch reveals a true total.
   if [ "${#refs[@]}" -ge "$cap" ]; then
-    log "scan: taking the $cap newest issue(s) for '$query' — SCAN_MAX_PER_SWEEP=$cap reached, more may match (this sweep sees only the head of the list)"
+    log "scan: taking the first $cap issue(s) from $what — SCAN_MAX_PER_SWEEP=$cap reached, more may match (this sweep sees only the head of the list)"
   else
-    log "scan: ${#refs[@]} issue(s) matched '$query' (cap: $cap, not reached — this is the full set)"
+    log "scan: ${#refs[@]} issue(s) matched $what (cap: $cap, not reached — this is the full set)"
   fi
-  local ref rc ok=0 escalated=0 failed=0
+  local ref rc ok=0 escalated=0 failed=0 skipped=0 ref_key run_file
+  local -a src_args
   for ref in "${refs[@]}"; do
+    if [ "${SCAN_RETRY_ESCALATED:-0}" != "1" ]; then
+      ref_key="$(scan_ref_key "$src" "$ref")"
+      run_file="$(rr_path "$ref_key")"
+      if [ -f "$run_file" ] && [ "$(jq -r '.status' "$run_file")" = "escalated" ]; then
+        log "scan: $ref already escalated ($(jq -r '.escalation.reason // "?"' "$run_file" | head -c 120)) — skipping; set SCAN_RETRY_ESCALATED=1 or run phase-a to retry"
+        skipped=$((skipped + 1))
+        continue
+      fi
+    fi
     log "scan: processing $ref"
+    src_args=()
+    [ "$src" = "slack" ] || src_args=(--source "$src")
     rc=0
-    "$BIN_DIR/pipeline.sh" phase-a "$ref" --source "$src" || rc=$?
+    "$BIN_DIR/pipeline.sh" phase-a "$ref" ${src_args[@]+"${src_args[@]}"} || rc=$?
     case "$rc" in
       0) ok=$((ok + 1)) ;;
       2) escalated=$((escalated + 1)) ;;
@@ -575,8 +611,78 @@ cmd_scan() {
         ;;
     esac
   done
-  log "scan: sweep complete — ok: $ok, escalated: $escalated, failed: $failed"
+  log "scan: sweep complete — ok: $ok, escalated: $escalated, failed: $failed, skipped (escalated earlier): $skipped"
   scan_report_pending
+  [ "$failed" -eq 0 ] || exit 1
+}
+
+scan_ref_key() { # <scan-source> <ref> → incident key (slack refs carry their own source)
+  local src="$1" ref="$2"
+  [ "$src" = "slack" ] && src="$(src_detect "$ref")"
+  incident_key "$src" "$(src_external_id "$src" "$ref")"
+}
+
+# cmd_tick — one pass of continuous operation, for a scheduler (a Claude app
+# scheduled task, cron, a /loop). Everything is a child process so one run's
+# exit (an escalation, a crash) never stops the pass; phase-b uses --no-wait so
+# the pass stays short, and the per-key lock makes overlapping ticks harmless.
+#   1. scan (SCAN_SOURCE) → phase-a for new incidents
+#   2. phase-b --no-wait for every run awaiting or in review
+#   3. report for every run whose review finished
+# Exit 0 when every child ended in a controlled state (0, or 2 = escalated),
+# 1 when any crashed. Bash owns this loop, so the scheduled prompt only has to
+# start it and relay the log (SPEC §2.1, §12).
+cmd_tick() {
+  local state_root f status eid src rc failed=0 advanced=0 reported=0
+  state_root="${STATE_ROOT:-$(fixsmith_root)/state}"
+  log "tick: scan (${SCAN_SOURCE:-sentry})"
+  rc=0
+  "$BIN_DIR/pipeline.sh" scan || rc=$?
+  [ "$rc" -eq 0 ] || {
+    failed=$((failed + 1))
+    log "WARN: tick: scan exited $rc — continuing with runs already in flight"
+  }
+  for f in "$state_root"/*/run.json; do
+    [ -f "$f" ] || continue
+    status="$(jq -r '.status' "$f")"
+    eid="$(jq -r '.incident.external_id' "$f")"
+    src="$(jq -r '.incident.source' "$f")"
+    if [ -z "$eid" ] || [ -z "$src" ]; then continue; fi
+    case "$status" in
+      awaiting_review | resolving)
+        if [ "$(jq -r '.pr.number' "$f")" = "0" ]; then
+          log "tick: $eid has no PR recorded (a DRY_RUN phase A) — skipping phase-b"
+          continue
+        fi
+        rc=0
+        "$BIN_DIR/pipeline.sh" phase-b "$eid" --source "$src" --no-wait || rc=$?
+        advanced=$((advanced + 1))
+        ;;
+      *) continue ;;
+    esac
+    case "$rc" in
+      0 | 2) ;;
+      *)
+        failed=$((failed + 1))
+        log "WARN: tick: phase-b failed for $eid (exit $rc)"
+        ;;
+    esac
+  done
+  # A second pass, so a review that finished in step 2 is reported this tick.
+  for f in "$state_root"/*/run.json; do
+    [ -f "$f" ] || continue
+    [ "$(jq -r '.status' "$f")" = "reporting" ] || continue
+    eid="$(jq -r '.incident.external_id' "$f")"
+    src="$(jq -r '.incident.source' "$f")"
+    rc=0
+    "$BIN_DIR/pipeline.sh" report "$eid" --source "$src" || rc=$?
+    reported=$((reported + 1))
+    [ "$rc" -eq 0 ] || {
+      failed=$((failed + 1))
+      log "WARN: tick: report failed for $eid (exit $rc)"
+    }
+  done
+  log "tick: complete — reviews checked: $advanced, reports: $reported, failures: $failed"
   [ "$failed" -eq 0 ] || exit 1
 }
 
@@ -779,9 +885,16 @@ main() {
         ;;
     esac
   done
+  if [ "$cmd" = "tick" ]; then
+    if [ -n "$ref" ] || [ -n "$source_override" ]; then
+      die "tick takes no arguments (SCAN_SOURCE picks the scan source)"
+    fi
+    cmd_tick
+    return 0
+  fi
   if [ "$cmd" = "scan" ]; then
     [ -z "$ref" ] || die "scan takes no <ref> — it discovers incidents itself (SCAN_QUERY filters)"
-    cmd_scan "${source_override:-sentry}"
+    cmd_scan "${source_override:-${SCAN_SOURCE:-sentry}}"
     return 0
   fi
   [ -n "$ref" ] || usage

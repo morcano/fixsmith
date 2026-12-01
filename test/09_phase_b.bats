@@ -339,3 +339,45 @@ EOF
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ "$(rr_get '.status')" = "reporting" ]
 }
+
+# --- tick: one scheduled pass (scan → phase-b --no-wait → report) -------------
+
+@test "tick advances a run whose review landed all the way to done" {
+  export SENTRY_AUTH_TOKEN=fake SENTRY_ORG=acme SENTRY_PROJECT=shop
+  export FAKE_CURL_MAP="$TEST_TMP/curl.map"
+  cat >"$FAKE_CURL_MAP" <<EOF
+/projects/acme/shop/issues/|$FIX/sentry_issue_list_empty.json|0
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+triaging CodeRabbit review findings|$FIX/envelope_lanes_done.json
+narrative for the incident-fix report|$FIX/envelope_report.json
+EOF
+  run "$PIPELINE" tick
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"tick: complete — reviews checked: 1, reports: 1, failures: 0"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "done" ]
+}
+
+@test "tick leaves a run without a review for the next pass" {
+  export SENTRY_AUTH_TOKEN=fake SENTRY_ORG=acme SENTRY_PROJECT=shop
+  export FAKE_CURL_MAP="$TEST_TMP/curl.map"
+  cat >"$FAKE_CURL_MAP" <<EOF
+/projects/acme/shop/issues/|$FIX/sentry_issue_list_empty.json|0
+EOF
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_quiet.json|0
+EOF
+  run "$PIPELINE" tick
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"leaving it for the next run"* ]]
+  [[ "$output" == *"reports: 0, failures: 0"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "resolving" ]
+}
+
+@test "tick rejects arguments" {
+  run "$PIPELINE" tick SHOP-4F2
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"tick takes no arguments"* ]]
+}
