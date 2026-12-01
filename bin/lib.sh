@@ -772,7 +772,7 @@ cc_is_error_terminal() {
   printf '%s' "$1" | jq -e '
     .is_error == true
     and ((.result // "") | tostring
-      | test("API Error: (429|5[0-9][0-9])|overloaded|rate.?limit|ECONNRESET|ETIMEDOUT|ENOTFOUND|socket hang up|network|timed out"; "i")
+      | test("API Error: (429|5[0-9][0-9])|overloaded|rate.?limit|ECONNRESET|ECONNREFUSED|ConnectionRefused|Unable to connect to API|ETIMEDOUT|ENOTFOUND|socket hang up|network|timed out"; "i")
       | not)
   ' >/dev/null 2>&1
 }

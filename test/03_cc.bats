@@ -313,3 +313,14 @@ EOF
   [ "$(cat "$FAKE_CLAUDE_COUNT_FILE")" = "4" ]
   [[ "$output" == *"retry 1/3"*"API Error: 529"* ]]
 }
+
+@test "cc retries an is_error envelope for a refused API connection" {
+  cat >"$TEST_TMP/envelope.json" <<'EOF'
+{"type":"result","subtype":"success","is_error":true,"result":"API Error: Unable to connect to API (ConnectionRefused)","total_cost_usd":0}
+EOF
+  export FAKE_CLAUDE_ENVELOPE="$TEST_TMP/envelope.json"
+  export FAKE_CLAUDE_EXIT=1
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$FAKE_CLAUDE_COUNT_FILE")" = "4" ]
+}

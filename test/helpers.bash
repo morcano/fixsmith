@@ -5,7 +5,13 @@
 
 fixsmith_test_setup() {
   TEST_TMP="$(mktemp -d)"
-  export PATH="$BATS_TEST_DIRNAME/bin:$PATH"
+  # pipeline.sh prepends Homebrew's bin dirs on macOS when they are missing from
+  # PATH; list them here, after the fakes, so they never shadow claude/gh/curl.
+  local brew_dirs="" d
+  for d in /usr/local/bin /opt/homebrew/bin; do
+    [ -d "$d" ] && brew_dirs+="$d:"
+  done
+  export PATH="$BATS_TEST_DIRNAME/bin:$brew_dirs$PATH"
   export STATE_ROOT="$TEST_TMP/state"
   export WT="$TEST_TMP/wt"
   mkdir -p "$WT"

@@ -30,6 +30,9 @@ if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
   printf '       macOS: brew install bash coreutils gettext (see ./install.sh)\n' >&2
   exit 1
 fi
+# The re-exec guard is for this process only: a child pipeline.sh (tick, scan)
+# may again start on the system bash and must be free to search for its own.
+unset FIXSMITH_BASH_REEXEC
 
 BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bin/lib.sh
