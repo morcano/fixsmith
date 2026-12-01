@@ -287,3 +287,40 @@ EOF
   printf '%s' "$output" | jq -e '.properties.pr_title.minLength == 1'
   printf '%s' "$output" | jq -e '.required | index("pr_title") != null'
 }
+
+@test "cc does not retry an is_error envelope that exits non-zero, and shows its message" {
+  # what the real CLI does for e.g. a bad --model: exit 1, subtype "success"
+  cat >"$TEST_TMP/envelope.json" <<'EOF'
+{"type":"result","subtype":"success","is_error":true,"result":"There's an issue with the selected model (claude-nope). It may not exist or you may not have access to it.","total_cost_usd":0}
+EOF
+  export FAKE_CLAUDE_ENVELOPE="$TEST_TMP/envelope.json"
+  export FAKE_CLAUDE_EXIT=1
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$FAKE_CLAUDE_COUNT_FILE")" = "1" ]
+  [[ "$output" != *"retry 1/3"* ]]
+  [[ "$output" == *"issue with the selected model"* ]]
+}
+
+@test "cc retries an is_error envelope for an API overload, naming the error" {
+  cat >"$TEST_TMP/envelope.json" <<'EOF'
+{"type":"result","subtype":"success","is_error":true,"result":"API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}","total_cost_usd":0}
+EOF
+  export FAKE_CLAUDE_ENVELOPE="$TEST_TMP/envelope.json"
+  export FAKE_CLAUDE_EXIT=1
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$FAKE_CLAUDE_COUNT_FILE")" = "4" ]
+  [[ "$output" == *"retry 1/3"*"API Error: 529"* ]]
+}
+
+@test "cc retries an is_error envelope for a refused API connection" {
+  cat >"$TEST_TMP/envelope.json" <<'EOF'
+{"type":"result","subtype":"success","is_error":true,"result":"API Error: Unable to connect to API (ConnectionRefused)","total_cost_usd":0}
+EOF
+  export FAKE_CLAUDE_ENVELOPE="$TEST_TMP/envelope.json"
+  export FAKE_CLAUDE_EXIT=1
+  run cc 'Read' 5 "$PROMPT"
+  [ "$status" -ne 0 ]
+  [ "$(cat "$FAKE_CLAUDE_COUNT_FILE")" = "4" ]
+}

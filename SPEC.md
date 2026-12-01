@@ -611,3 +611,11 @@ Append entries here instead of silently deviating from the spec. Format:
   than `SENTRY_ORG` is refused, since a short ID is unique only within its
   org; (c) the run lock treats a PID-less lock younger than a minute as held
   (its owner may be between mkdir and writing the PID) rather than stale.
+- [2026-12-01] Field report from a macOS scheduled task: (a) schedulers start
+  with a PATH that omits Homebrew, so `env bash` picked bash 3.2 and
+  `timeout`/`gtimeout` was missing; `pipeline.sh` now prepends existing
+  Homebrew bin directories (only when absent) and re-execs under bash ≥ 4, or
+  dies with an install hint. (b) The CLI exits non-zero on `is_error`
+  envelopes whose subtype is `success`; §7 already says `is_error` is not
+  retried, so `cc` now stops on them, except API conditions that clear on
+  their own (429, 5xx, overload, network), which stay on the retry path.
