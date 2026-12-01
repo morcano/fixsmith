@@ -16,6 +16,22 @@ All notable changes to fixsmith are documented here. The format follows
   Claude Code loop). `adapters/source/sentry.sh --list` provides the issue
   listing (endpoint verified 2026-07-15).
 
+### Fixed
+
+- Sentry short IDs whose project slug contains hyphens
+  (`THRIVE-PRODUCTION-5DT`) are auto-detected; they previously needed
+  `--source sentry`.
+- Sentry issue links in short-ID form (`…sentry.io/issues/PROJ-4F2`, as the
+  daily triage posts write them) are accepted as refs, by the sentry adapter,
+  and by the clickup adapter's link enrichment. Numeric-id links are still
+  rejected as refs.
+- Phase B no longer treats CodeRabbit's "Review triggered" ack, its "review in
+  progress" placeholder or a rate-limit notice as a finished review.
+- Phase B triage no longer sees inline comments whose review thread is already
+  resolved, which re-queued fixed findings into the next round.
+- `cc` reads `.structured_output` when `--json-schema` is in effect, falling
+  back to `.result`.
+
 ## [0.1.0] — 2026-07-15
 
 First working end-to-end alpha: incident in, reviewed draft PR + HTML report

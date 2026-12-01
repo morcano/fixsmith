@@ -57,7 +57,16 @@ main() {
   case "$ref" in
     http://* | https://*)
       issue_id="$(printf '%s' "$ref" | sed -E 's#.*/issues/([0-9]+).*#\1#')"
-      [[ "$issue_id" =~ ^[0-9]+$ ]] || die "sentry adapter: cannot extract an issue id from URL: $ref"
+      if ! [[ "$issue_id" =~ ^[0-9]+$ ]]; then
+        # short-ID link (…/issues/PROJ-4F2), the form triage posts use
+        local url_short
+        url_short="$(_sentry_url_short_id "$ref")" ||
+          die "sentry adapter: cannot extract an issue id from URL: $ref"
+        resolved="$(sentry_get "/organizations/$SENTRY_ORG/shortids/$(src_external_id sentry "$url_short")/")" ||
+          die "sentry adapter: short ID lookup failed for $url_short"
+        issue_id="$(printf '%s' "$resolved" | jq -r '.groupId // empty')"
+        [ -n "$issue_id" ] || die "sentry adapter: short ID lookup returned no groupId for $url_short"
+      fi
       ;;
     *[!0-9]*)
       local short

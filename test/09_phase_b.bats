@@ -176,6 +176,55 @@ EOF
   [ "$(rr_get '.status')" = "reporting" ]
 }
 
+@test "phase-b does not mistake CodeRabbit's command ack or progress note for a review" {
+  export REVIEW_TIMEOUT_MIN=0
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_ack_only.json|0
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2
+  # only acks and a placeholder so far: keep waiting (here: time out), never triage
+  [ "$status" -eq 2 ]
+  [[ "$output" != *"review activity detected"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [[ "$(rr_get '.escalation.reason')" == "review timeout"* ]]
+}
+
+@test "phase-b waits past the ack until the real review lands" {
+  cat >"$FAKE_GH_MAP" <<EOF
+once:pr view 42|$FIX/gh_pr_view_ack_only.json|0
+pr view 42|$FIX/gh_pr_view_ready.json|0
+graphql|$FIX/gh_review_threads.json|0
+issues/42/comments|$FIX/gh_issue_comments.json|0
+pulls/42/comments|$FIX/gh_inline_comments.json|0
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+triaging CodeRabbit review findings|$FIX/envelope_lanes_done.json
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'review activity detected' <<<"$output")" -eq 1 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "reporting" ]
+}
+
+@test "phase-b drops inline comments whose review thread is already resolved" {
+  cat >"$FAKE_GH_MAP" <<EOF
+pr view 42|$FIX/gh_pr_view_ready.json|0
+graphql|$FIX/gh_review_threads.json|0
+issues/42/comments|$FIX/gh_issue_comments.json|0
+pulls/42/comments|$FIX/gh_inline_comments_with_resolved.json|0
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+triaging CodeRabbit review findings|$FIX/envelope_lanes_done.json
+EOF
+  run "$PIPELINE" phase-b SHOP-4F2
+  [ "$status" -eq 0 ]
+  findings="$STATE_ROOT/sentry-shop-4f2/logs/findings-round-1.json"
+  # 901 roots an open thread and stays; 800's thread was resolved last round
+  jq -e '[.inline_comments[].id] == [901]' "$findings"
+  jq -e '[.unresolved_threads[].id] == [901]' "$findings"
+}
+
 @test "phase-b no-op fix escalates" {
   cat >"$FAKE_CLAUDE_MAP" <<EOF
 triaging CodeRabbit review findings|$FIX/envelope_lanes_fix_a.json

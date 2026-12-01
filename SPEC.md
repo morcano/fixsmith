@@ -521,3 +521,37 @@ Append entries here instead of silently deviating from the spec. Format:
   REVIEW_TIMEOUT_MIN and escalates quiet PRs, so sweeping it would
   mass-escalate slow reviews — scan prints pending phase-b refs instead and
   leaves the timing to the scheduler.
+- [2026-12-01] The 2026-07-14 ref-shape entry rejected every Sentry URL, but the
+  daily Sentry triage posts that feed this pipeline link issues as
+  `…sentry.io/issues/<SHORT-ID>`, so a link pasted from a post failed at
+  `src_detect`. The concern behind the rule was two keys for one issue; a URL
+  whose `/issues/` segment *is* the short ID cannot produce one. Chose to accept
+  short-ID URLs (reduced to the short ID before keying and before the adapter
+  call) and keep rejecting numeric-id URLs.
+- [2026-12-01] §5 `wait_for_coderabbit` counted any `coderabbitai` comment newer
+  than the last commit as review arrival. CodeRabbit acknowledges our own
+  `@coderabbitai review` request immediately ("Actions performed — Review
+  triggered") and posts a "review in progress" placeholder, so triage could run
+  before any finding existed and close the loop as clean. Chose to exclude
+  command acks, in-progress placeholders and rate-limit notices from the arrival
+  check; a review that never lands still ends in the review-timeout escalation.
+- [2026-12-01] §5 triage data sources: the REST inline-comment list includes
+  comments whose review thread is already resolved, so round N re-presented
+  findings fixed in round N-1 and invited a no-op fix or a false oscillation.
+  Chose to drop inline comments that root a resolved thread (by `databaseId`),
+  keeping the three sources otherwise unchanged; when the thread query returns
+  nothing, no inline comment is dropped.
+- [2026-12-01] §7 says `cc` echoes `.result`. With `--json-schema`, `claude -p`
+  returns the schema-validated object in `.structured_output`; `.result` is the
+  final text (identical JSON on CLI 2.1.x, but not what the schema constrains).
+  Chose to prefer `.structured_output` when it is an object and fall back to
+  `.result`, so schema-less calls are unchanged.
+- [2026-12-01] `src_detect` recognised a Sentry short ID only as
+  `<slug>-<suffix>` with no hyphen inside the slug, but Sentry derives the
+  prefix from the project slug, which may contain hyphens
+  (`THRIVE-PRODUCTION-5DT`). Every ID in the triage posts therefore failed
+  auto-detection and needed `--source sentry`. Widened the shape to allow
+  hyphens in the prefix; the last hyphen still separates the suffix.
+  The same short-ID link form is now accepted by the sentry adapter (resolved
+  through the short-ID lookup) and recognised when the clickup adapter scans a
+  ticket for Sentry links to enrich.

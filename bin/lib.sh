@@ -143,9 +143,29 @@ digest() {
 
 # ------------------------------------------------------------ ref / source --
 
+# _sentry_url_short_id <url> → the short ID a Sentry issue URL carries in its
+# /issues/<id> segment, or exit 1 when that segment is missing or numeric.
+# Links in Sentry digests and Slack triage posts use the short-ID form
+# (…sentry.io/issues/PROJ-4F2); a numeric group id would yield a second key for
+# the same issue and defeat idempotency, so it is never accepted here (SPEC §12).
+_sentry_url_short_id() {
+  local seg="$1"
+  case "$seg" in
+    *sentry.io/*issues/*) ;;
+    *) return 1 ;;
+  esac
+  seg="${seg%%\?*}"
+  seg="${seg%%#*}"
+  seg="${seg#*/issues/}"
+  seg="${seg%%/*}"
+  [[ "$seg" =~ ^[A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9]+$ ]] || return 1
+  printf '%s\n' "$seg"
+}
+
 # src_detect <ref> → sentry|clickup (SPEC §5: auto-detect by shape).
-# Sentry refs are short IDs only; Sentry URLs are rejected so that one issue
-# never yields two keys (short-id vs numeric-id) and breaks idempotency.
+# Sentry refs are short IDs, or issue URLs that carry the short ID (the form
+# the daily triage posts link to). Numeric-id Sentry URLs are rejected so that
+# one issue never yields two keys and breaks idempotency.
 # ClickUp custom task IDs (BUG-123) collide with the sentry shape — callers
 # must pass --source clickup for those (SPEC §12).
 src_detect() {
@@ -157,10 +177,14 @@ src_detect() {
       return 0
       ;;
     http://* | https://*)
-      die "src_detect: unsupported URL (for Sentry pass the short ID): $ref"
+      if _sentry_url_short_id "$ref" >/dev/null; then
+        printf 'sentry\n'
+        return 0
+      fi
+      die "src_detect: unsupported URL (for Sentry pass the short ID or a /issues/<SHORT-ID> link): $ref"
       ;;
   esac
-  if [[ "$ref" =~ ^[A-Za-z][A-Za-z0-9_]*-[A-Za-z0-9]+$ ]]; then
+  if [[ "$ref" =~ ^[A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9]+$ ]]; then
     printf 'sentry\n'
   elif [[ "$ref" =~ ^#?[A-Za-z0-9]+$ ]]; then
     printf 'clickup\n'
@@ -176,6 +200,12 @@ src_external_id() {
   local source="$1" ref="$2" id
   case "$source" in
     sentry)
+      case "$ref" in
+        http://* | https://*)
+          ref="$(_sentry_url_short_id "$ref")" ||
+            die "src_external_id: no short ID in Sentry URL (numeric ids are not accepted): $ref"
+          ;;
+      esac
       printf '%s\n' "$ref" | tr '[:lower:]' '[:upper:]'
       ;;
     clickup)
@@ -763,8 +793,14 @@ cc() {
     escalate "budget cap exceeded: usd_spent=$(rr_get '.budget.usd_spent') > BUDGET_USD_PER_RUN=$BUDGET_USD_PER_RUN"
   fi
 
+  # With --json-schema the CLI returns the validated object in
+  # .structured_output; .result is the model's final text, which happens to be
+  # the same JSON today but is not what the schema constrains. Prefer the
+  # structured field and fall back to .result for schema-less calls.
   local result
-  result="$(printf '%s' "$envelope" | jq -r '.result')"
+  result="$(printf '%s' "$envelope" | jq -r '
+    if (.structured_output | type) == "object" then (.structured_output | tojson)
+    else .result end')"
   printf '%s' "$result" | jq -e . >/dev/null 2>&1 ||
     die "cc: result from $prompt_file is not valid JSON: $(printf '%s' "$result" | head -c 300)"
   if [ -n "${CC_CONTRACT_JQ:-}" ]; then

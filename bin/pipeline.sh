@@ -287,10 +287,17 @@ findings_add_fingerprints() {
 wait_for_coderabbit() {
   local pr="$1" since posted_retrigger=0 deadline payload
   local arrived_jq skip_jq
+  # Not every CodeRabbit comment is a review. It acknowledges our own
+  # `@coderabbitai review` request at once ("Actions performed — Review
+  # triggered"), and posts a "review in progress" placeholder before the real
+  # walkthrough. Counting either as arrival sent triage in before any finding
+  # existed — an empty fix_now, `@coderabbitai resolve`, and a "clean" review
+  # that never happened. Rate-limit notices are likewise not a review.
   # shellcheck disable=SC2016 # $since is a jq --argjson variable, not shell
   arrived_jq='[.reviews[]?, .comments[]?]
     | map(select(((.author.login) // "") | startswith("coderabbitai")))
     | map(select((.body // "") | test("Review skipped|Bot user detected") | not))
+    | map(select((.body // "") | test("Actions performed|review in progress|Currently processing new changes|Rate limit exceeded"; "i") | not))
     | map(select(((.submittedAt // .createdAt // "1970-01-01T00:00:00Z") | fromdateiso8601) > $since))
     | length > 0'
   # shellcheck disable=SC2016 # $since is a jq --argjson variable, not shell
@@ -323,22 +330,33 @@ wait_for_coderabbit() {
 
 # collect_findings <pr> — merge the three triage data sources (SPEC §5):
 # REST inline comments, GraphQL unresolved reviewThreads, summary comment.
+#
+# The REST list returns every CodeRabbit inline comment ever posted, including
+# ones whose thread has since been resolved (CodeRabbit resolves a thread once a
+# push addresses it). Passing those through put round-1 findings back in front
+# of round-2 triage, where re-queuing an already-fixed item ends in a no-op fix
+# or an oscillation escalation. So the thread query runs first, and inline
+# comments that root a resolved thread are dropped (SPEC §12).
 collect_findings() {
-  local pr="$1" inline threads summary query
-  inline="$(gh api "repos/$(gh_repo)/pulls/$pr/comments" --paginate |
-    jq -s 'add // [] | [.[]
-      | select((.user.login // "") | startswith("coderabbitai"))
-      | select(.in_reply_to_id == null)
-      | {id: .id, path: (.path // "summary"), line: (.line // .original_line // 0), body: (.body // "")}]' |
-    findings_add_fingerprints)"
+  local pr="$1" inline threads_raw threads resolved_ids summary query
   # shellcheck disable=SC2016 # $owner/$repo/$pr are GraphQL variables, not shell
   query='query($owner: String!, $repo: String!, $pr: Int!) { repository(owner: $owner, name: $repo) { pullRequest(number: $pr) { reviewThreads(first: 100) { nodes { isResolved comments(first: 10) { nodes { databaseId path line body author { login } } } } } } } }'
-  threads="$(gh api graphql -f query="$query" \
-    -f owner="$GITHUB_ORG" -f repo="$GITHUB_REPO" -F pr="$pr" |
+  threads_raw="$(gh api graphql -f query="$query" \
+    -f owner="$GITHUB_ORG" -f repo="$GITHUB_REPO" -F pr="$pr")"
+  resolved_ids="$(printf '%s' "$threads_raw" | jq -c '[.data.repository.pullRequest.reviewThreads.nodes[]?
+    | select(.isResolved == true) | .comments.nodes[0].databaseId // empty]')"
+  threads="$(printf '%s' "$threads_raw" |
     jq '[.data.repository.pullRequest.reviewThreads.nodes[]?
       | select(.isResolved == false)
       | (.comments.nodes[0] // {})
       | {id: (.databaseId // 0), path: (.path // "thread"), line: (.line // 0), body: (.body // "")}]' |
+    findings_add_fingerprints)"
+  inline="$(gh api "repos/$(gh_repo)/pulls/$pr/comments" --paginate |
+    jq -s --argjson resolved "$resolved_ids" 'add // [] | [.[]
+      | select((.user.login // "") | startswith("coderabbitai"))
+      | select(.in_reply_to_id == null)
+      | select(.id as $id | $resolved | index($id) | not)
+      | {id: .id, path: (.path // "summary"), line: (.line // .original_line // 0), body: (.body // "")}]' |
     findings_add_fingerprints)"
   summary="$(gh api "repos/$(gh_repo)/issues/$pr/comments" --paginate |
     jq -s 'add // [] | [.[]
@@ -748,6 +766,9 @@ main() {
   fi
   external_id="$(src_external_id "$src" "$ref")"
   key="$(incident_key "$src" "$external_id")"
+  # A Sentry URL is only a carrier for its short ID: hand the adapter the
+  # canonical short ID so it takes the same lookup path as a bare ref.
+  [ "$src" = "sentry" ] && ref="$external_id"
 
   case "$cmd" in
     status)

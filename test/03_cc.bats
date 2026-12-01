@@ -199,6 +199,15 @@ EOF
   done
 }
 
+@test "cc prefers .structured_output over the free-text .result" {
+  cat >"$TEST_TMP/envelope.json" <<'EOF'
+{"type":"result","subtype":"success","is_error":false,"result":"Here you go: done.","structured_output":{"ok":true,"n":2},"total_cost_usd":0.01}
+EOF
+  export FAKE_CLAUDE_ENVELOPE="$TEST_TMP/envelope.json"
+  result="$(cc 'Read' 5 "$PROMPT")"
+  printf '%s' "$result" | jq -e '.ok == true and .n == 2'
+}
+
 @test "cc rejects a result that is not valid JSON" {
   cat >"$TEST_TMP/envelope.json" <<'EOF'
 {"type":"result","subtype":"success","is_error":false,"result":"Sorry, here is prose instead.","total_cost_usd":0.01}
