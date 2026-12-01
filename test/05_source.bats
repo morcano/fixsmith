@@ -55,6 +55,23 @@ teardown() { fixsmith_test_teardown; }
   [[ "$output" == *"organization 'other', not SENTRY_ORG 'acme'"* ]]
   run src_external_id sentry 'https://sentry.io/organizations/other/issues/SHOP-4F2/'
   [ "$status" -ne 0 ]
+  # an org in the host and another in the path: both must match
+  [ "$(src_external_id sentry 'https://acme.sentry.io/organizations/acme/issues/SHOP-4F2/')" = SHOP-4F2 ]
+  run src_external_id sentry 'https://other.sentry.io/organizations/acme/issues/SHOP-4F2/'
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"organization 'other'"* ]]
+  run src_external_id sentry 'https://acme.sentry.io/organizations/other/issues/SHOP-4F2/'
+  [ "$status" -ne 0 ]
+}
+
+@test "a Sentry issue path inside the query string or fragment is not an issue link" {
+  run src_external_id sentry 'https://sentry.io?next=/issues/SHOP-4F2'
+  [ "$status" -ne 0 ]
+  run src_external_id sentry 'https://acme.sentry.io/?next=/issues/SHOP-4F2'
+  [ "$status" -ne 0 ]
+  run src_external_id sentry 'https://acme.sentry.io/#/issues/SHOP-4F2'
+  [ "$status" -ne 0 ]
+  [ "$(src_external_id sentry 'https://acme.sentry.io/issues/SHOP-4F2?query=value')" = SHOP-4F2 ]
 }
 
 @test "src_external_id and incident_key produce canonical §6.0 values" {

@@ -155,10 +155,15 @@ _sentry_url_short_id() {
     sentry.io | *.sentry.io) ;;
     *) return 1 ;;
   esac
-  path="${url#*://}"
-  path="/${path#*/}"
+  # Drop query and fragment first, so "?next=/issues/X" is never read as a
+  # path; then require a path after the authority.
+  path="${url%%#*}"
   path="${path%%\?*}"
-  path="${path%%#*}"
+  path="${path#*://}"
+  case "$path" in
+    */*) path="/${path#*/}" ;;
+    *) return 1 ;;
+  esac
   case "$path" in
     */issues/*) ;;
     *) return 1 ;;
@@ -169,18 +174,26 @@ _sentry_url_short_id() {
   # A short ID is only unique within its organization. When the link names one
   # (…/organizations/<org>/… or <org>.sentry.io) and it is not ours, the same
   # short ID could resolve to an unrelated issue under SENTRY_ORG — refuse it.
+  # Both places can name an org (<org>.sentry.io/organizations/<org>/…); each
+  # one named must match. Region and apex hosts name none.
+  local -a orgs=()
+  case "$host" in
+    sentry.io | us.sentry.io | de.sentry.io | www.sentry.io) ;;
+    *.sentry.io) orgs+=("${host%.sentry.io}") ;;
+  esac
   case "$path" in
-    /organizations/*) org="${path#/organizations/}" && org="${org%%/*}" ;;
-    *)
-      case "$host" in
-        sentry.io | us.sentry.io | de.sentry.io | www.sentry.io) ;;
-        *.sentry.io) org="${host%.sentry.io}" ;;
-      esac
+    /organizations/*)
+      org="${path#/organizations/}"
+      orgs+=("${org%%/*}")
       ;;
   esac
-  if [ -n "$org" ] && [ -n "${SENTRY_ORG:-}" ] && [ "$org" != "$SENTRY_ORG" ]; then
-    log "WARN: Sentry link belongs to organization '$org', not SENTRY_ORG '$SENTRY_ORG' — ignoring: $url"
-    return 1
+  if [ -n "${SENTRY_ORG:-}" ]; then
+    for org in ${orgs[@]+"${orgs[@]}"}; do # empty-array safe under set -u on bash < 4.4
+      if [ "$org" != "$SENTRY_ORG" ]; then
+        log "WARN: Sentry link belongs to organization '$org', not SENTRY_ORG '$SENTRY_ORG' — ignoring: $url"
+        return 1
+      fi
+    done
   fi
   printf '%s\n' "$seg"
 }
