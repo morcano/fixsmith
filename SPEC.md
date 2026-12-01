@@ -317,6 +317,10 @@ asked to respect is not a bound the model is guaranteed to respect.
 `escalation` is `null` until a guard fires; afterwards it is
 `{"reason": "", "at": "<ISO-8601 UTC>"}` (see §12).
 
+Optional `notify.slack` (absent until first set) holds the notice id the run
+was last announced with in the Slack triage thread (`escalated:<at>`,
+`pr:<url>`, `done:<url>`); a scan posts a line only when the id changes.
+
 ### 6.4 report narrative (write_report)
 
 ```json
@@ -401,7 +405,7 @@ CONF_THRESHOLD=0.8  MAX_ROUNDS=3
 SCAN_SOURCE=sentry  SCAN_QUERY="is:unresolved"  SCAN_MAX_PER_SWEEP=5   # scan (v1.1)
 SCAN_RETRY_ESCALATED=0
 SLACK_BOT_TOKEN= SLACK_TRIAGE_CHANNEL= SLACK_TRIAGE_LOOKBACK_HOURS=24   # optional
-SLACK_TRIAGE_MATCH= SLACK_TRIAGE_STOP_AT=
+SLACK_TRIAGE_MATCH= SLACK_TRIAGE_STOP_AT= SLACK_TRIAGE_REPLY=0
 REVIEW_TIMEOUT_MIN=30  POLL_INTERVAL_SEC=60  CALL_TIMEOUT=15m
 BUDGET_USD_PER_CALL=0     BUDGET_USD_PER_RUN=0     MODEL=sonnet   # 0 = no cap; see §7
 PROTECTED_PATHS="app/Billing/** database/migrations/** app/Auth/**"
@@ -619,3 +623,11 @@ Append entries here instead of silently deviating from the spec. Format:
   envelopes whose subtype is `success`; §7 already says `is_error` is not
   retried, so `cc` now stops on them, except API conditions that clear on
   their own (429, 5xx, overload, network), which stay on the retry path.
+- [2026-12-01] Optional triage-thread replies (`SLACK_TRIAGE_REPLY=1`): after a
+  Slack sweep, `scan` posts one `chat.postMessage` reply under the triage post
+  listing new outcomes for the post's incidents (PR opened, skipped with the
+  escalation reason, review finished). Deduplicated via `run.json`
+  `notify.slack` (§6.3), recorded only after a successful post and never under
+  DRY_RUN. A failed post warns and is retried by the next sweep; it never
+  fails the sweep. Outcomes reached by phase-b/report later in the same tick
+  are announced by the next sweep that still sees the post.

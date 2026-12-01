@@ -28,6 +28,10 @@ All notable changes to fixsmith are documented here. The format follows
   Claude Code loop). `adapters/source/sentry.sh --list` provides the issue
   listing (endpoint verified 2026-07-15).
 
+- **Triage-thread replies** — with `SLACK_TRIAGE_REPLY=1`, each Slack sweep
+  replies in the triage post's thread with the incidents that got a draft PR,
+  were skipped (and why), or finished review; each outcome is posted once.
+
 ### Fixed
 
 - **macOS schedulers:** `pipeline.sh` adds Homebrew's bin directories to a

@@ -928,3 +928,66 @@ cc() {
   fi
   printf '%s\n' "$result"
 }
+
+# ------------------------------------------------ slack triage-thread replies
+
+# slack_triage_notice <run.json> → "<notice-id>\t<line>" for the run's
+# current outcome, or nothing when there is nothing worth telling the channel
+# yet. The notice id changes only when the outcome does, so a run is announced
+# once per outcome however many sweeps re-read the same post.
+slack_triage_notice() {
+  jq -r '
+    def esc: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
+    (.incident.external_id // .incident.key | esc) as $id
+    | (.incident.url // "") as $url
+    | (if $url != "" then "<\($url)|\($id)>" else $id end) as $ref
+    | if .status == "escalated" then
+        "escalated:\(.escalation.at // "")\t:no_entry_sign: \($ref) — skipped: \((.escalation.reason // "no reason recorded") | .[0:200] | esc)"
+      elif (.status | IN("awaiting_review", "resolving", "reporting")) and (.pr.url // "") != "" then
+        "pr:\(.pr.url)\t:wrench: \($ref) — draft PR opened: \(.pr.url)"
+      elif .status == "done" and (.pr.url // "") != "" then
+        "done:\(.pr.url)\t:white_check_mark: \($ref) — review loop finished, PR ready for a human: \(.pr.url)"
+      else empty end
+  ' "$1"
+}
+
+# slack_triage_reply <post-ts> <ref...> — post one threaded reply under the
+# triage post listing what changed for its incidents since the last reply
+# (SLACK_TRIAGE_REPLY=1). Each run records the notice it was announced with
+# (.notify.slack), so re-reading the post every sweep never repeats a line.
+slack_triage_reply() {
+  local ts="$1" ref src key run_file notice id line text="" n=0
+  shift
+  local -a keys=() ids=()
+  for ref in "$@"; do
+    src="$(src_detect "$ref")"
+    key="$(incident_key "$src" "$(src_external_id "$src" "$ref")")"
+    run_file="$(rr_path "$key")"
+    [ -f "$run_file" ] || continue
+    notice="$(slack_triage_notice "$run_file")"
+    [ -n "$notice" ] || continue
+    id="${notice%%$'\t'*}"
+    line="${notice#*$'\t'}"
+    [ "$(jq -r '.notify.slack // ""' "$run_file")" != "$id" ] || continue
+    text+="${line}"$'\n'
+    keys+=("$key")
+    ids+=("$id")
+    n=$((n + 1))
+  done
+  if [ "$n" -eq 0 ]; then
+    log "scan: nothing new to post to the triage thread"
+    return 0
+  fi
+  printf 'fixsmith update:\n%s' "$text" |
+    "$(fixsmith_root)/adapters/source/slack.sh" --reply "$ts" || return 1
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    log "scan: DRY_RUN — not marking $n incident(s) as announced"
+    return 0
+  fi
+  local i
+  for i in "${!keys[@]}"; do
+    rr_init "${keys[$i]}"
+    rr_set '.notify.slack' "$(jq -n --arg v "${ids[$i]}" '$v')"
+  done
+  log "scan: posted $n update(s) to the triage thread"
+}

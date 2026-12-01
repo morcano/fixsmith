@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Slack triage-post source (optional; SPEC §12 2026-12-01): discovery only.
 # usage: adapters/source/slack.sh --list <limit> → JSON array of refs on stdout
+#        adapters/source/slack.sh --post <limit> → {"ts": "<post ts>", "refs": [...]}
+#        adapters/source/slack.sh --reply <thread-ts>  (message text on stdin)
+#
+# --reply is the one write: it posts a threaded reply under the triage post
+# (chat.postMessage, needs chat:write) and honours DRY_RUN=1 by logging it.
 #
 # Some teams already triage incidents into a daily Slack post (a person, a bot
 # or a scheduled Claude task writing "these are today's issues"). This adapter
@@ -38,21 +43,22 @@ slack_get() { # <path?query> — authenticated GET
   curl -sS -f -H "Authorization: Bearer $SLACK_BOT_TOKEN" "$API_BASE$1"
 }
 
-# triage_text — stdin: conversations.history response → the newest matching
-# post's text (message text + attachment text), cut at SLACK_TRIAGE_STOP_AT.
-triage_text() {
-  jq -r --arg match "${SLACK_TRIAGE_MATCH:-}" --arg stop "${SLACK_TRIAGE_STOP_AT:-}" '
+# triage_post — stdin: conversations.history response → {ts, text} of the
+# newest matching post (message text + attachment text, cut at
+# SLACK_TRIAGE_STOP_AT), or {ts: "", text: ""} when none matches.
+triage_post() {
+  jq -c --arg match "${SLACK_TRIAGE_MATCH:-}" --arg stop "${SLACK_TRIAGE_STOP_AT:-}" '
     [.messages[]?
       | select((.subtype // "") | IN("", "bot_message", "thread_broadcast"))
-      | ([.text // ""] + [.attachments[]? | (.text // .fallback // "")] | join("\n"))
-      | select(test("sentry\\.io/|app\\.clickup\\.com/"))
-      | select($match == "" or test($match; "i"))]
-    | first // ""
-    | if $stop == "" then . else sub("(?s)(" + $stop + ").*$"; ""; "i") end'
+      | {ts: (.ts // ""), text: ([.text // ""] + [.attachments[]? | (.text // .fallback // "")] | join("\n"))}
+      | select(.text | test("sentry\\.io/|app\\.clickup\\.com/"))
+      | select($match == "" or (.text | test($match; "i")))]
+    | first // {ts: "", text: ""}
+    | if $stop == "" then . else .text |= sub("(?s)(" + $stop + ").*$"; ""; "i") end'
 }
 
-list_refs() { # <limit>
-  local limit="$1" oldest resp text url key out='[]' seen=" "
+list_post() { # <limit> → {ts, refs}
+  local limit="$1" oldest resp post ts text url key out='[]' seen=" "
   [[ "$limit" =~ ^[0-9]+$ ]] || die "slack adapter: --list limit must be a number, got: $limit"
   local hours="${SLACK_TRIAGE_LOOKBACK_HOURS:-24}"
   [[ "$hours" =~ ^[0-9]+$ ]] || die "slack adapter: SLACK_TRIAGE_LOOKBACK_HOURS must be a number, got: $hours"
@@ -61,10 +67,12 @@ list_refs() { # <limit>
     die "slack adapter: conversations.history failed for $SLACK_TRIAGE_CHANNEL"
   printf '%s' "$resp" | jq -e '.ok == true' >/dev/null ||
     die "slack adapter: Slack API error: $(printf '%s' "$resp" | jq -r '.error // "unknown"')"
-  text="$(printf '%s' "$resp" | triage_text)"
+  post="$(printf '%s' "$resp" | triage_post)"
+  ts="$(printf '%s' "$post" | jq -r '.ts')"
+  text="$(printf '%s' "$post" | jq -r '.text')"
   if [ -z "$text" ]; then
     log "slack adapter: no triage post with incident links in the last ${hours}h"
-    printf '[]\n'
+    printf '{"ts":"","refs":[]}\n'
     return 0
   fi
   # Slack markup is <url|label>; a URL ends at whitespace, | or >.
@@ -85,15 +93,41 @@ list_refs() { # <limit>
     seen+="$key "
     out="$(printf '%s' "$out" | jq --arg u "$url" '. + [$u]')"
   done < <(printf '%s' "$text" | grep -Eo 'https?://[^[:space:]|>]+' || true)
-  printf '%s' "$out" | jq --argjson n "$limit" '.[0:$n]'
+  printf '%s' "$out" | jq -c --arg ts "$ts" --argjson n "$limit" '{ts: $ts, refs: .[0:$n]}'
+}
+
+# reply <thread-ts> — stdin: message text → a reply in the triage post's thread.
+reply() {
+  local thread_ts="$1" text payload resp
+  [[ "$thread_ts" =~ ^[0-9]+\.[0-9]+$ ]] || die "slack adapter: --reply needs a message ts, got: $thread_ts"
+  text="$(cat)"
+  [ -n "$text" ] || die "slack adapter: --reply got an empty message"
+  payload="$(jq -nc --arg c "$SLACK_TRIAGE_CHANNEL" --arg t "$thread_ts" --arg x "$text" \
+    '{channel: $c, thread_ts: $t, text: $x, unfurl_links: false, unfurl_media: false}')"
+  if [ "${DRY_RUN:-0}" = "1" ]; then
+    log "DRY_RUN: curl -X POST $API_BASE/chat.postMessage --data $payload"
+    return 0
+  fi
+  resp="$(curl -sS -f -X POST -H "Authorization: Bearer $SLACK_BOT_TOKEN" \
+    -H 'Content-Type: application/json; charset=utf-8' \
+    --data "$payload" "$API_BASE/chat.postMessage")" ||
+    die "slack adapter: chat.postMessage failed for $SLACK_TRIAGE_CHANNEL"
+  printf '%s' "$resp" | jq -e '.ok == true' >/dev/null ||
+    die "slack adapter: Slack API error: $(printf '%s' "$resp" | jq -r '.error // "unknown"')"
 }
 
 main() {
-  [ "${1:-}" = "--list" ] ||
-    die "usage: adapters/source/slack.sh --list [limit] (discovery only — refs go to phase-a)"
   : "${SLACK_BOT_TOKEN:?slack adapter: SLACK_BOT_TOKEN must be set}"
   : "${SLACK_TRIAGE_CHANNEL:?slack adapter: SLACK_TRIAGE_CHANNEL must be set}"
-  list_refs "${2:-5}"
+  case "${1:-}" in
+    --list) list_post "${2:-5}" | jq -c '.refs' ;;
+    --post) list_post "${2:-5}" ;;
+    --reply)
+      [ $# -eq 2 ] || die "usage: adapters/source/slack.sh --reply <thread-ts> (text on stdin)"
+      reply "$2"
+      ;;
+    *) die "usage: adapters/source/slack.sh --list|--post [limit] | --reply <thread-ts>" ;;
+  esac
 }
 
 main "$@"

@@ -590,7 +590,7 @@ scan_report_pending() {
 # every tick — a paid call each time, for a gate that will most likely fail the
 # same way. An explicit `phase-a <ref>` still retries them (SPEC §12).
 cmd_scan() {
-  local src="${1:-sentry}" cap="${SCAN_MAX_PER_SWEEP:-5}" refs_json what
+  local src="${1:-sentry}" cap="${SCAN_MAX_PER_SWEEP:-5}" refs_json what post_json post_ts=""
   case "$src" in
     sentry)
       require_env SENTRY_ORG SENTRY_PROJECT SENTRY_AUTH_TOKEN
@@ -602,8 +602,10 @@ cmd_scan() {
     slack)
       require_env SLACK_BOT_TOKEN SLACK_TRIAGE_CHANNEL
       what="the triage post in $SLACK_TRIAGE_CHANNEL"
-      refs_json="$("$(fixsmith_root)/adapters/source/slack.sh" --list "$cap")" ||
+      post_json="$("$(fixsmith_root)/adapters/source/slack.sh" --post "$cap")" ||
         die "scan: reading the triage post failed"
+      post_ts="$(printf '%s' "$post_json" | jq -r '.ts')"
+      refs_json="$(printf '%s' "$post_json" | jq -c '.refs')"
       ;;
     *) die "scan: unsupported source '$src' (sentry|slack)" ;;
   esac
@@ -649,6 +651,10 @@ cmd_scan() {
     esac
   done
   log "scan: sweep complete — ok: $ok, escalated: $escalated, failed: $failed, skipped (escalated earlier): $skipped"
+  if [ "$src" = "slack" ] && [ "${SLACK_TRIAGE_REPLY:-0}" = "1" ] && [ -n "$post_ts" ]; then
+    slack_triage_reply "$post_ts" "${refs[@]}" ||
+      log "WARN: scan: posting the summary to the triage thread failed — will retry next sweep"
+  fi
   scan_report_pending
   [ "$failed" -eq 0 ] || exit 1
 }
