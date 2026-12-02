@@ -1,8 +1,9 @@
-# fixsmith risk-flag stop list
+# fixsmith risk flags
 
-The following areas are off-limits for automated fixes. When investigating,
-list every applicable flag in the verdict's risk_flags array (exact values);
-when fixing, never modify files in these areas — refuse in your notes instead.
+These flags mark sensitive areas of a codebase. When investigating, list every
+applicable flag in the verdict's risk_flags array (exact values). Flagging is
+classification only: report a flag whenever the area is touched, independent of
+whether the fix is small and safe.
 
 - auth: authentication, authorization, sessions, password/token handling,
   permission checks, user identity.
@@ -13,5 +14,6 @@ when fixing, never modify files in these areas — refuse in your notes instead.
 - external_api: the contract of outbound third-party integrations (request
   shapes, auth flows, webhook signatures).
 
-When in doubt whether an area qualifies, flag it. Never weaken or delete
-tests, assertions, or validation to make a fix pass.
+Each project splits these flags into hard-blocked and advisory; the split for
+this run follows below. When in doubt whether an area qualifies, flag it.
+Never weaken or delete tests, assertions, or validation to make a fix pass.

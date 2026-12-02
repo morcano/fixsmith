@@ -13,8 +13,8 @@ If you need more context, you may inspect the PR read-only via `gh pr view` /
 
 ## Lane policy (SPEC §5)
 
-- escalate: anything security-related, anything touching an area on the
-  risk-flag stop list you were given, and heavy lifts (multi-file refactors,
+- escalate: anything security-related, anything touching an area under a
+  hard-blocked risk flag you were given, and heavy lifts (multi-file refactors,
   architectural changes, behaviour changes beyond the fix). These are never
   fixed automatically, regardless of severity. reason must be one of:
   "security", "risk_flag:<name>", "heavy_lift".

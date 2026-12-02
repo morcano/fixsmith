@@ -124,8 +124,8 @@ EOF
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ "$(rr_get '.status')" = "escalated" ]
   [[ "$(rr_get '.escalation.reason')" == *"gate failed"* ]]
-  [[ "$(rr_get '.escalation.reason')" == *"risk flags: payments"* ]]
-  [[ "$(rr_get '.escalation.reason')" == *"confidence 0.4"* ]]
+  [[ "$(rr_get '.escalation.reason')" == *"hard-blocked risk flags: payments"* ]]
+  [ "$(rr_get '.gate.tier')" = "escalate" ]
   [ "$(rr_get '.ticket.id')" = "none-sentry-shop-4f2" ]
   [ ! -d "$STATE_ROOT/sentry-shop-4f2/wt" ]
   run git -C "$PROJECT_PATH" show-ref --verify --quiet refs/heads/fix/sentry-shop-4f2
@@ -149,6 +149,76 @@ EOF
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ "$(rr_get '.status')" = "awaiting_review" ]
   [ "$(rr_get '.escalation')" = "null" ]
+}
+
+@test "phase-a advisory risk flags: fix proceeds, PR labelled for careful review" {
+  export FAKE_CLAUDE_ARGS_LOG="$TEST_TMP/claude.args"
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_advisory.json
+Apply the fix described|$FIX/envelope_resolve_ok.json|$TEST_TMP/edit.sh
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+  [ "$(rr_get '.gate.tier')" = "fix" ]
+  [ "$(rr_get '.gate.advisory_flags | join(",")')" = "auth,external_api" ]
+  [[ "$output" == *"Needs careful review"* ]]
+  [[ "$output" == *"DRY_RUN: gh pr edit"*"--add-label fixsmith:careful-review"* ]]
+  [[ "$output" != *"fixsmith:suggestion"* ]]
+  [[ "$output" == *"@coderabbitai"*"review"* ]]
+  # every judgment call carries this run's hard-block/advisory split
+  grep -Fq 'Advisory flags: auth, external_api.' "$TEST_TMP/claude.args"
+}
+
+@test "phase-a suggestion tier: draft PR with the patch, no review loop" {
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_suggest.json
+"kind":"suggestion"|$FIX/envelope_resolve_ok.json|$TEST_TMP/edit.sh
+EOF
+  export TEST_CMD=false # a failing check informs the body, it does not escalate
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "suggested" ]
+  [ "$(rr_get '.gate.tier')" = "suggest" ]
+  [ "$(rr_get '.escalation')" = "null" ]
+  [[ "$output" == *'--title \[Auto\]\ \[suggestion\]\ Guard\ the\ session'* ]]
+  [[ "$output" == *"Suggested patch"* ]]
+  [[ "$output" == *"test: **failed**"* ]]
+  [[ "$output" == *"--add-label fixsmith:suggestion"* ]]
+  [[ "$output" == *"--add-label fixsmith:careful-review"* ]]
+  [[ "$output" != *"@coderabbitai"* ]]
+  # phase-b and reset both leave a suggestion alone
+  export MAX_ROUNDS=3 POLL_INTERVAL_SEC=0 REVIEW_TIMEOUT_MIN=1
+  run "$PIPELINE" phase-b SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"status is 'suggested' — nothing to do"* ]]
+  run "$PIPELINE" reset SHOP-4F2
+  [ "$status" -ne 0 ]
+  [ "$(rr_get '.status')" = "suggested" ]
+}
+
+@test "phase-a suggestion tier with no patch escalates as a no-op" {
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_suggest.json
+Apply the fix described|$FIX/envelope_resolve_noop.json
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 2 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [[ "$(rr_get '.escalation.reason')" == "no-op fix in phase A"* ]]
+}
+
+@test "phase-a SUGGEST_MODE=off escalates what would have been a suggestion" {
+  export SUGGEST_MODE=off
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_suggest.json
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 2 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.escalation.reason')" = "phase A gate failed: not auto-fixable; confidence 0.55 < threshold 0.8; risk flags (advisory): auth" ]
 }
 
 @test "phase-a no-op fix escalates" {

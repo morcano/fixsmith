@@ -269,6 +269,18 @@ reply_setup() {
   [ -z "$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")" ]
 }
 
+@test "triage-thread notice names advisory flags and suggested patches" {
+  seed_run sentry-shop-4f2 awaiting_review \
+    '.pr = {number: 42, url: "https://github.com/acme/shop/pull/42"} | .incident.external_id = "SHOP-4F2"
+     | .gate = {tier: "fix", reason: "", blocked_flags: [], advisory_flags: ["auth"]}'
+  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
+  [[ "$out" == "pr:"*"draft PR opened (careful review: auth): https://github.com/acme/shop/pull/42" ]]
+  rr_set '.status' 'suggested'
+  rr_set '.gate' '{"tier": "suggest", "reason": "not auto-fixable; confidence 0.55 < threshold 0.8", "blocked_flags": [], "advisory_flags": []}'
+  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
+  [[ "$out" == "suggested:https://github.com/acme/shop/pull/42"$'\t'":bulb: "*"suggested patch for a human (not auto-fixable; confidence 0.55 &lt; threshold 0.8): https://github.com/acme/shop/pull/42" ]]
+}
+
 @test "triage-thread reply is off by default and only logged under DRY_RUN" {
   slack_setup
   printf 'chat.postMessage|%s|0\n' "$FIX/slack_post_ok.json" >>"$FAKE_CURL_MAP"

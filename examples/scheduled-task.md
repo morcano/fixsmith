@@ -45,7 +45,8 @@ Run one fixsmith pass from this folder.
    edit any file. If the command fails, report it; do not try to fix or retry.
 3. When it exits, reply with a short summary of this pass only, taken from its
    output:
-   - new draft PRs opened (with links),
+   - new draft PRs opened (with links), marking suggested patches and
+     PRs labelled for careful review,
    - runs that escalated, each with its reason,
    - runs still waiting for review,
    - reports delivered,

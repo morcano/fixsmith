@@ -17,15 +17,21 @@ The incident key is: ${INCIDENT_KEY}
    names mentioned by the reporter).
 2. Determine the root cause. Be specific: name the file, the function, and
    the faulty assumption.
-3. Decide auto-fixability conservatively:
+3. Decide auto-fixability on the fix itself:
    - The fix must be small, local, and testable. Anything architectural,
      multi-subsystem, or behaviour-changing beyond the bug is NOT auto-fixable.
+   - Judge auto_fixable on the size and locality of the fix alone. Risk flags
+     are reported separately and the caller applies the project's policy to
+     them: do not set auto_fixable to false only because a flag applies.
+   - An error returned by a third-party service (rate limit, 5xx, timeout) is
+     still auto-fixable when the code-side fix is small: retry with backoff,
+     throttling, or handling the failure gracefully.
    - If the incident does not contain enough information to even locate the
      code, set auto_fixable to false and confidence to 0.2 or lower, and state
      in fix_plan exactly what information is missing (reason: insufficient_info).
      This text is posted back to the ticket as a clarifying question.
-   - If the affected code touches any area on the risk-flag stop list you were
-     given, list every applicable flag in risk_flags.
+   - If the affected code touches any area described by the risk flags you
+     were given, list every applicable flag in risk_flags.
 4. Write a fix plan: imperative steps for a minimal diff, naming exact files.
 
 ## Output contract (SPEC §6.1)
