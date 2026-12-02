@@ -13,8 +13,10 @@ URL/ID — the pipeline:
 
 1. **Investigates** the issue in an isolated `git worktree` (read-only research step)
    and produces a structured verdict: root cause, confidence, risk flags, fix plan.
-2. **Gates** the verdict deterministically. Only unambiguous, low-risk fixes proceed
-   automatically; everything else escalates to a human via a tracker ticket.
+2. **Gates** the verdict deterministically into three tiers: confident, small fixes
+   proceed automatically; located but uncertain ones become a **suggested patch**
+   (a labelled draft PR outside the review loop); the rest escalate to a human via
+   a tracker ticket (§5 step 5).
 3. **Executes** the happy path: creates **or binds** the tracker ticket (an incident
    that arrived as a ClickUp bug ticket reuses it), applies the fix, commits, pushes,
    opens a **draft** PR, requests a CodeRabbit review.
@@ -36,8 +38,11 @@ These five principles resolve all design disputes in this codebase:
 2. **Claude edits, bash commits.** No judgment step ever runs `git commit`, `git push`,
    `gh pr create`, or posts a comment. Every irreversible side effect happens in
    `pipeline.sh`, after a `jq`-verifiable condition.
-3. **Conservative by default.** Draft PRs only. Never auto-merge. Risk-flagged code is
-   never auto-fixed. When any guard fires, escalate loudly — never fail silently.
+3. **Conservative by default.** Draft PRs only. Never auto-merge. Code under a
+   *hard-blocked* risk flag (`HARD_BLOCK_FLAGS`, default payments, migration,
+   secrets) is never auto-fixed; the remaining flags are advisory and label the PR
+   for careful review (§5 step 5). When any guard fires, escalate loudly — never
+   fail silently.
 4. **Resumable and idempotent.** All state is keyed by the incident key (§6.0) in
    `state/<KEY>/run.json`. Re-running any phase must not create duplicate tickets,
    branches, PRs, or comments.
@@ -55,8 +60,10 @@ The tool lives in its **own repository, sibling to the target project**
   `envsubst`, and piped to `claude -p`. They are **not** installed as skills into the
   target repo. (Users who prefer in-repo skills can copy them to
   `.claude/skills/<name>/SKILL.md` — the prompt text is compatible.)
-- The risk-flag stop list is injected per call via `--append-system-prompt` from
-  `config/risk-flags.md`, so it is present regardless of the target repo's setup.
+- The risk-flag definitions are injected per call via `--append-system-prompt` from
+  `config/risk-flags.md`, followed by this run's hard-block/advisory split
+  (`risk_policy_text` in lib.sh), so prompts and the bash gate always agree and the
+  policy is present regardless of the target repo's setup.
 - Judgment calls run with the **worktree as cwd** (`(cd "$WT" && claude -p ...)`),
   so the target repo's own `CLAUDE.md` (if any) loads naturally and project
   conventions apply. `--bare` is never used (it would skip that discovery).
@@ -165,10 +172,23 @@ the state dir, the branch suffix, the ticket tag, and the PR marker.
    origin/${BASE_BRANCH}`.
 4. **Investigate** (judgment): run `prompts/investigate.md` with cwd = worktree,
    read-only tools. Input: path to `incident.json`. Output: verdict JSON → run.json.
-5. **Gate** (deterministic, in bash):
-   `jq -e '.auto_fixable and (.confidence >= $thr) and (.risk_flags | length == 0)'`.
-    - **Fail** → tracker ticket with the verdict, status `escalated`, cleanup worktree, exit.
-    - **Pass** → continue.
+5. **Gate** (deterministic, in bash: `gate_decide`, recorded as `run.json.gate`).
+   Risk flags split into *hard-blocked* (`HARD_BLOCK_FLAGS`) and *advisory* (the
+   rest). Tiers, first match wins:
+    - **escalate** — any hard-blocked flag is present.
+    - **fix** — `auto_fixable and confidence >= CONF_THRESHOLD`.
+    - **suggest** — `SUGGEST_MODE=pr`, `files` is non-empty (the code was located) and
+      `confidence >= SUGGEST_THRESHOLD` (default 0.4).
+    - **escalate** — everything else.
+
+   Escalate → tracker ticket with the verdict, status `escalated`, cleanup worktree,
+   exit. Fix and suggest → continue. Advisory flags never change the tier; they add a
+   "Needs careful review" section to the PR body and the `REVIEW_LABEL` label.
+   **Suggest** runs step 7's fix call with `kind: "suggestion"`; lint/test results are
+   reported in the PR body instead of gating (no `VERIFY_CMD` pass), a no-op still
+   escalates. Steps 8-9 run with a `[suggestion] ` title prefix and the
+   `SUGGEST_LABEL` label; step 10 sets status `suggested` (terminal: no review
+   request, phase B and `reset` leave it alone).
 6. **Ensure ticket**: if the incident already lives in the configured tracker
    (`incident.source == TRACKER`, e.g. a ClickUp bug ticket with `TRACKER=clickup`),
    bind to it and post the verdict + fix plan as a comment; otherwise
@@ -305,10 +325,11 @@ asked to respect is not a bound the model is guaranteed to respect.
 ```json
 {
   "incident": {"source": "", "external_id": "", "key": "", "url": ""},
-  "status": "phase_a|awaiting_review|resolving|reporting|done|escalated",
+  "status": "phase_a|awaiting_review|resolving|reporting|done|escalated|suggested",
   "verdict": {}, "ticket": {"id": "", "url": ""}, "pr": {"number": 0, "url": ""},
   "rounds": [{"n": 1, "digest": "sha256", "fixed": 0, "acked": 0, "commit": ""}],
   "escalation": null,
+  "gate": null,
   "report": {"path": "", "delivered": false},
   "budget": {"usd_spent": 0.0, "calls": 0}
 }
@@ -317,9 +338,12 @@ asked to respect is not a bound the model is guaranteed to respect.
 `escalation` is `null` until a guard fires; afterwards it is
 `{"reason": "", "at": "<ISO-8601 UTC>"}` (see §12).
 
+`gate` is `null` until step 5 runs; afterwards it is
+`{"tier": "fix|suggest|escalate", "reason": "", "blocked_flags": [], "advisory_flags": []}`.
+
 Optional `notify.slack` (absent until first set) holds the notice id the run
 was last announced with in the Slack triage thread (`escalated:<at>`,
-`pr:<url>`, `done:<url>`); a scan posts a line only when the id changes.
+`pr:<url>`, `suggested:<url>`, `done:<url>`); a scan posts a line only when the id changes.
 
 ### 6.4 report narrative (write_report)
 
@@ -402,6 +426,9 @@ PROFILE=profiles/generic.env
 BASE_BRANCH=main  BRANCH_PREFIX=fix/  PR_TITLE_PREFIX=
 VERIFY_CMD=                 # optional second-opinion hook (local reviewer CLI)
 CONF_THRESHOLD=0.8  MAX_ROUNDS=3
+HARD_BLOCK_FLAGS="payments migration secrets"   # rest of the §6.1 flags are advisory
+SUGGEST_MODE=pr  SUGGEST_THRESHOLD=0.4          # suggestion tier (off = strict gate)
+REVIEW_LABEL=fixsmith:careful-review  SUGGEST_LABEL=fixsmith:suggestion   # empty = no label
 SCAN_SOURCE=sentry  SCAN_QUERY="is:unresolved"  SCAN_MAX_PER_SWEEP=5   # scan (v1.1)
 SCAN_RETRY_ESCALATED=0
 SLACK_BOT_TOKEN= SLACK_TRIAGE_CHANNEL= SLACK_TRIAGE_LOOKBACK_HOURS=24   # optional
@@ -423,8 +450,8 @@ above and prints fix hints.
 
 Auto-merge (never, any version). ~~Issue discovery/scan mode~~ (shipped as the
 v1.1 `scan` subcommand, §5). Parallel issue processing (worktrees make it cheap
-later; out of scope now). Multi-repo orchestration. Fixing anything that touches risk
-flags. MCP integrations (v1.1, optional). Incident sources beyond Sentry and ClickUp
+later; out of scope now). Multi-repo orchestration. Fixing anything under a hard-blocked
+risk flag. MCP integrations (v1.1, optional). Incident sources beyond Sentry and ClickUp
 (e.g. GitHub issues as input — v1.1).
 
 ## 12. Open questions
@@ -631,3 +658,20 @@ Append entries here instead of silently deviating from the spec. Format:
   DRY_RUN. A failed post warns and is retried by the next sweep; it never
   fails the sweep. Outcomes reached by phase-b/report later in the same tick
   are announced by the next sweep that still sees the post.
+- [2026-12-02] Field report: on a real triage feed the §5 step-5 gate passed
+  almost nothing. Every verdict was `auto_fixable: false`, and most carried
+  auth/external_api flags; each condition vetoed alone, so lowering
+  `CONF_THRESHOLD` changed nothing. Cause of the `auto_fixable` collapse: the
+  stop list told the model flagged areas were "off-limits for automated fixes",
+  so it folded flags into fixability. Amended §2.3 and step 5 (owner-approved):
+  (a) flags split into hard-blocked (`HARD_BLOCK_FLAGS`, default payments,
+  migration, secrets) and advisory; advisory flags label the PR instead of
+  vetoing; (b) a `suggest` tier between fix and escalate opens a labelled draft
+  PR with a suggested patch and stops (status `suggested`); (c) investigate now
+  judges `auto_fixable` on the fix alone and treats small code-side fixes to
+  third-party failures (retry/backoff, throttling, graceful handling) as
+  fixable. Triage lanes escalate `risk_flag:<name>` only for hard-blocked flags.
+  `SUGGEST_MODE=off` plus `HARD_BLOCK_FLAGS` listing all five flags restores the
+  previous gate exactly. Kept conservative: hard-blocked flags still veto
+  everything, code that was not located never becomes a suggestion, and a
+  suggestion never enters the automated review loop.

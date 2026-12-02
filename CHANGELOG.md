@@ -6,6 +6,18 @@ All notable changes to fixsmith are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Three-tier phase-A gate.** Risk flags are now hard-blocked
+  (`HARD_BLOCK_FLAGS`, default payments, migration, secrets) or advisory;
+  advisory flags (auth, external_api by default) no longer veto a fix, they
+  label the draft PR `fixsmith:careful-review`. Incidents below the auto-fix
+  bar whose code was located, at confidence ≥ `SUGGEST_THRESHOLD` (0.4), get
+  a `[suggestion]` draft PR with the patch, labelled `fixsmith:suggestion`,
+  outside the review loop (new terminal status `suggested`). Investigate no
+  longer marks an incident not auto-fixable just because a flag applies.
+  `SUGGEST_MODE=off` and all five flags in `HARD_BLOCK_FLAGS` restore the old gate.
+
 ### Added
 
 - **`pipeline.sh tick`** — one scheduler pass: scan, `phase-b --no-wait` for

@@ -337,6 +337,7 @@ rr_init() {
     pr: {number: 0, url: ""},
     rounds: [],
     escalation: null,
+    gate: null,
     report: {path: "", delivered: false},
     budget: {usd_spent: 0, calls: 0}
   }' >"$RR_FILE"
@@ -464,6 +465,17 @@ gh_pr_create() { # <base> <head> <title> <body> → PR URL on stdout ("" in DRY_
   [ $# -eq 4 ] || die "usage: gh_pr_create <base> <head> <title> <body>"
   side_effect gh pr create --draft --base "$1" --head "$2" \
     --title "$3" --body "$4" -R "$(gh_repo)"
+}
+
+# gh_pr_add_label <pr-number-or-url> <label> — best-effort: creates the label
+# when the repo lacks it (--force makes that idempotent), then applies it. A
+# failure only warns: a missing label must never fail an otherwise good run.
+gh_pr_add_label() {
+  [ $# -eq 2 ] || die "usage: gh_pr_add_label <pr-number-or-url> <label>"
+  side_effect gh label create "$2" --force --color FBCA04 -R "$(gh_repo)" >/dev/null ||
+    log "WARN: could not create label '$2'"
+  side_effect gh pr edit "$1" --add-label "$2" -R "$(gh_repo)" >/dev/null ||
+    log "WARN: could not add label '$2' to PR $1"
 }
 
 gh_pr_comment() { # <pr-number-or-url> <body>
@@ -705,6 +717,98 @@ contract_schema_lanes() { # §6.2
         "properties":{"fingerprint":{"type":"string"},"reason":{"type":"string"}}}}}}'
 }
 
+# ------------------------------------------------------- gate (§5 step 5) ---
+
+# The §6.1 risk-flag vocabulary. HARD_BLOCK_FLAGS must be a subset of it.
+RISK_FLAGS_ALL="auth payments migration secrets external_api"
+
+# gate_hard_block_flags → the configured hard-block flags as a JSON array.
+# HARD_BLOCK_FLAGS unset → the conservative default (payments migration
+# secrets); set but empty → nothing is hard-blocked. Space- or comma-separated.
+# An unknown flag dies: a typo must not silently un-block an area.
+gate_hard_block_flags() {
+  local raw="${HARD_BLOCK_FLAGS-payments migration secrets}" flag out="[]"
+  for flag in ${raw//,/ }; do
+    case " $RISK_FLAGS_ALL " in
+      *" $flag "*) out="$(jq -cn --argjson a "$out" --arg f "$flag" '$a + [$f] | unique')" ;;
+      *) die "HARD_BLOCK_FLAGS: unknown risk flag '$flag' (allowed: $RISK_FLAGS_ALL)" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+# gate_suggest_enabled — exit 0 iff the suggestion tier is on (SUGGEST_MODE).
+gate_suggest_enabled() {
+  case "${SUGGEST_MODE:-pr}" in
+    pr) return 0 ;;
+    off) return 1 ;;
+    *) die "SUGGEST_MODE must be 'pr' or 'off' (got '${SUGGEST_MODE}')" ;;
+  esac
+}
+
+# gate_decide <verdict-json> → {"tier","reason","blocked_flags","advisory_flags"}
+#
+# The deterministic phase-A gate (SPEC §5 step 5). Tiers, first match wins:
+#   escalate — a risk flag on the HARD_BLOCK_FLAGS list is present;
+#   fix      — auto_fixable and confidence >= CONF_THRESHOLD;
+#   suggest  — SUGGEST_MODE=pr, the code was located (files non-empty) and
+#              confidence >= SUGGEST_THRESHOLD: a draft PR carrying a suggested
+#              patch for a human, outside the review loop;
+#   escalate — everything else.
+# Risk flags that are not hard-blocked are advisory: they never change the
+# tier, they label the PR for careful review.
+gate_decide() {
+  [ $# -eq 1 ] || die "usage: gate_decide <verdict-json>"
+  local hard suggest=false
+  hard="$(gate_hard_block_flags)" || return 1
+  gate_suggest_enabled && suggest=true
+  printf '%s' "$1" | jq -c \
+    --argjson thr "${CONF_THRESHOLD:?CONF_THRESHOLD must be set}" \
+    --argjson sthr "${SUGGEST_THRESHOLD:-0.4}" \
+    --argjson hard "$hard" --argjson suggest "$suggest" '
+    ([.risk_flags[] | select(IN($hard[]))] | unique) as $blocked
+    | ([.risk_flags[] | select(IN($hard[]) | not)] | unique) as $advisory
+    | (if ($advisory | length) == 0 then [] else ["risk flags (advisory): \($advisory | join(", "))"] end) as $note
+    | if ($blocked | length) > 0 then
+        {tier: "escalate", reason: (["hard-blocked risk flags: \($blocked | join(", "))"] + $note | join("; "))}
+      elif .auto_fixable and .confidence >= $thr then
+        {tier: "fix", reason: ""}
+      elif $suggest and (.files | length) > 0 and .confidence >= $sthr then
+        {tier: "suggest", reason: ([
+          (if .auto_fixable then empty else "not auto-fixable" end),
+          (if .confidence >= $thr then empty else "confidence \(.confidence) < threshold \($thr)" end)
+        ] + $note | join("; "))}
+      else
+        {tier: "escalate", reason: ([
+          (if .auto_fixable then empty else "not auto-fixable" end),
+          (if .confidence >= $thr then empty else "confidence \(.confidence) < threshold \($thr)" end),
+          (if $suggest and .confidence < $sthr then "below suggestion floor \($sthr)" else empty end),
+          (if $suggest and (.files | length) == 0 then "code not located" else empty end)
+        ] + $note | join("; "))}
+      end
+    | . + {blocked_flags: $blocked, advisory_flags: $advisory}'
+}
+
+# risk_policy_text → the system-prompt addendum for every judgment call:
+# config/risk-flags.md (flag definitions) plus this run's hard-block/advisory
+# split, so prompts and the bash gate always agree on which areas are off-limits.
+risk_policy_text() {
+  local file hard
+  file="$(fixsmith_root)/config/risk-flags.md"
+  [ -f "$file" ] || die "missing risk-flag definitions: $file"
+  hard="$(gate_hard_block_flags)" || return 1
+  cat "$file"
+  jq -rn --argjson hard "$hard" --arg all "$RISK_FLAGS_ALL" '
+    ($all | split(" ")) as $all
+    | ([$all[] | select(IN($hard[]) | not)]) as $adv
+    | "\n## Policy for this run\n\n"
+      + "Hard-blocked flags: \(if ($hard | length) == 0 then "none" else $hard | join(", ") end). "
+      + "Never modify code in these areas; if a task requires it, make no change and say so in your notes.\n\n"
+      + "Advisory flags: \(if ($adv | length) == 0 then "none" else $adv | join(", ") end). "
+      + "You may change code in these areas when the task requires it. Keep such changes minimal; "
+      + "the pull request is labelled for careful human review."'
+}
+
 # ---------------------------------------------------------------- tracker ---
 
 # tracker_load — source adapters/tracker/${TRACKER:-none}.sh and verify it
@@ -729,7 +833,7 @@ tracker_load() {
 
 # ------------------------------------------------------------ cc() (SPEC §7)
 
-# cc_log_context_estimate <prompt_file> <prompt> <risk_flags_file> <tools>
+# cc_log_context_estimate <prompt_file> <prompt> <risk_policy_text> <tools>
 #
 # Pre-flight, best-effort sizing of what we are about to send. This is only the
 # portion cc controls: `claude -p` has no way to report assembled context before
@@ -739,11 +843,11 @@ tracker_load() {
 # cc_log_usage reports the real numbers afterwards. ~4 chars/token is a rough
 # English heuristic, not a tokenizer.
 cc_log_context_estimate() {
-  [ $# -eq 4 ] || die "usage: cc_log_context_estimate <prompt_file> <prompt> <risk_flags_file> <tools>"
-  local prompt_file="$1" prompt="$2" risk_flags_file="$3" tools="$4"
+  [ $# -eq 4 ] || die "usage: cc_log_context_estimate <prompt_file> <prompt> <risk_policy_text> <tools>"
+  local prompt_file="$1" prompt="$2" risk_policy="$3" tools="$4"
   local prompt_chars sys_chars total_chars est_tokens claude_md="none"
   prompt_chars="${#prompt}"
-  sys_chars="$(wc -c <"$risk_flags_file" | tr -d ' ')"
+  sys_chars="${#risk_policy}"
   total_chars=$((prompt_chars + sys_chars))
   est_tokens=$((total_chars / 4))
   if [ -f "$WT/CLAUDE.md" ]; then
@@ -831,11 +935,10 @@ cc() {
     prompt="$(cat "$prompt_file")"
   fi
 
-  local risk_flags_file
-  risk_flags_file="$(fixsmith_root)/config/risk-flags.md"
-  [ -f "$risk_flags_file" ] || die "cc: missing risk-flag stop list: $risk_flags_file"
+  local risk_policy
+  risk_policy="$(risk_policy_text)" || die "cc: could not build the risk-flag policy"
 
-  cc_log_context_estimate "$prompt_file" "$prompt" "$risk_flags_file" "$tools"
+  cc_log_context_estimate "$prompt_file" "$prompt" "$risk_policy" "$tools"
 
   # Only pass --max-budget-usd when a cap is actually configured; the flag caps
   # on notional API-equivalent cost, which is not real spend on subscription auth.
@@ -866,7 +969,7 @@ cc() {
       ${budget_flag[@]+"${budget_flag[@]}"} \
       ${schema_flag[@]+"${schema_flag[@]}"} \
       --model "$MODEL" \
-      --append-system-prompt "$(cat "$risk_flags_file")")"; then
+      --append-system-prompt "$risk_policy")"; then
       rc=0
     else
       rc=$?
@@ -943,8 +1046,10 @@ slack_triage_notice() {
     | (if $url != "" then "<\($url)|\($id)>" else $id end) as $ref
     | if .status == "escalated" then
         "escalated:\(.escalation.at // "")\t:no_entry_sign: \($ref) — skipped: \((.escalation.reason // "no reason recorded") | .[0:200] | esc)"
+      elif .status == "suggested" and (.pr.url // "") != "" then
+        "suggested:\(.pr.url)\t:bulb: \($ref) — suggested patch for a human (\((.gate.reason // "below the auto-fix bar") | .[0:160] | esc)): \(.pr.url)"
       elif (.status | IN("awaiting_review", "resolving", "reporting")) and (.pr.url // "") != "" then
-        "pr:\(.pr.url)\t:wrench: \($ref) — draft PR opened: \(.pr.url)"
+        "pr:\(.pr.url)\t:wrench: \($ref) — draft PR opened\(if ((.gate.advisory_flags // []) | length) > 0 then " (careful review: \(.gate.advisory_flags | join(", ")))" else "" end): \(.pr.url)"
       elif .status == "done" and (.pr.url // "") != "" then
         "done:\(.pr.url)\t:white_check_mark: \($ref) — review loop finished, PR ready for a human: \(.pr.url)"
       else empty end

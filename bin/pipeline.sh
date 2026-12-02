@@ -103,14 +103,6 @@ run_cmd_in_wt() {
   (cd "$WT" && bash -c "$cmd") >"$STATE_DIR/logs/$label.log" 2>&1
 }
 
-gate_fail_reason() { # <verdict-json> → human-readable reason for the gate fail
-  printf '%s' "$1" | jq -r --argjson thr "$CONF_THRESHOLD" '[
-    (if .auto_fixable then empty else "not auto-fixable" end),
-    (if .confidence >= $thr then empty else "confidence \(.confidence) < threshold \($thr)" end),
-    (if (.risk_flags | length) == 0 then empty else "risk flags: \(.risk_flags | join(", "))" end)
-  ] | join("; ")'
-}
-
 # ensure_ticket <key> <incident-file> <verdict-json> — SPEC §5 step 6.
 # Binds when the incident already lives in the configured tracker; otherwise
 # reuses a ticket tagged <key> or creates one. Idempotent per §2.4.
@@ -212,42 +204,63 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
     INCIDENT_JSON="$STATE_DIR/incident.json" INCIDENT_KEY="$key")"
   rr_set '.verdict' "$verdict"
 
-  # -- 5. deterministic gate ----------------------------------------------------
-  if ! printf '%s' "$verdict" | jq -e --argjson thr "$CONF_THRESHOLD" \
-    '.auto_fixable and (.confidence >= $thr) and (.risk_flags | length == 0)' >/dev/null; then
-    local reason
-    reason="$(gate_fail_reason "$verdict")"
-    log "phase-a: gate failed for $key: $reason"
+  # -- 5. deterministic gate: fix | suggest | escalate (SPEC §5 step 5) ---------
+  local gate tier gate_reason advisory
+  gate="$(gate_decide "$verdict")"
+  rr_set '.gate' "$gate"
+  tier="$(printf '%s' "$gate" | jq -r '.tier')"
+  gate_reason="$(printf '%s' "$gate" | jq -r '.reason')"
+  advisory="$(printf '%s' "$gate" | jq -r '.advisory_flags | join(", ")')"
+  if [ "$tier" = "escalate" ]; then
+    log "phase-a: gate failed for $key: $gate_reason"
     ensure_ticket "$key" "$STATE_DIR/incident.json" "$verdict"
     wt_cleanup "$key" "$branch"
-    escalate "phase A gate failed: $reason"
+    escalate "phase A gate failed: $gate_reason"
   fi
-  log "phase-a: gate passed for $key"
+  log "phase-a: gate passed for $key — tier $tier${advisory:+ (advisory risk flags: $advisory)}"
 
   # -- 6. ensure ticket ---------------------------------------------------------
   ensure_ticket "$key" "$STATE_DIR/incident.json" "$verdict"
 
   # -- 7. fix (judgment) + checks + optional VERIFY_CMD ---------------------------
-  local task fix_out
-  task="$(printf '%s' "$verdict" | jq -c '{kind: "verdict", verdict: .}')"
+  # A suggestion runs the same fix step, but its checks only inform the PR body:
+  # it is a starting point for a human, not a change fixsmith vouches for.
+  local task fix_out kind=verdict checks_note=""
+  [ "$tier" = "suggest" ] && kind=suggestion
+  task="$(printf '%s' "$verdict" | jq -c --arg kind "$kind" '{kind: $kind, verdict: .}')"
   fix_out="$(CC_CONTRACT_JQ="$(contract_jq_resolve)" CC_JSON_SCHEMA="$(contract_schema_resolve)" cc 'Read,Grep,Glob,Edit,Write' 20 \
     "$(fixsmith_root)/prompts/resolve_finding.md" TASK_JSON="$task")"
   if [ -z "$(git -C "$WT" status --porcelain)" ]; then
     escalate "no-op fix in phase A: $(printf '%s' "$fix_out" | jq -r '.notes' | head -c 200)"
   fi
-  run_cmd_in_wt lint "${LINT_CMD:-}" || escalate "lint failed in phase A (see $STATE_DIR/logs/lint.log)"
-  run_cmd_in_wt test "${TEST_CMD:-}" || escalate "tests failed in phase A (see $STATE_DIR/logs/test.log)"
-  if [ -n "${VERIFY_CMD:-}" ]; then
-    if ! run_cmd_in_wt verify "$VERIFY_CMD"; then
-      log "phase-a: VERIFY_CMD failed — one corrective pass (SPEC §5 step 7)"
-      task="$(jq -cn --argjson verdict "$verdict" \
-        --rawfile vout "$STATE_DIR/logs/verify.log" \
-        '{kind: "corrective", verdict: $verdict, verify_output: $vout}')"
-      fix_out="$(CC_CONTRACT_JQ="$(contract_jq_resolve)" CC_JSON_SCHEMA="$(contract_schema_resolve)" cc 'Read,Grep,Glob,Edit,Write' 20 \
-        "$(fixsmith_root)/prompts/resolve_finding.md" TASK_JSON="$task")"
-      run_cmd_in_wt lint "${LINT_CMD:-}" || escalate "lint failed after corrective pass (see $STATE_DIR/logs/lint.log)"
-      run_cmd_in_wt test "${TEST_CMD:-}" || escalate "tests failed after corrective pass (see $STATE_DIR/logs/test.log)"
-      run_cmd_in_wt verify "$VERIFY_CMD" || escalate "VERIFY_CMD failed after corrective pass (see $STATE_DIR/logs/verify.log)"
+  if [ "$tier" = "suggest" ]; then
+    local check check_cmd
+    for check in lint test; do
+      check_cmd="${LINT_CMD:-}"
+      [ "$check" = "test" ] && check_cmd="${TEST_CMD:-}"
+      if [ -z "$check_cmd" ]; then
+        checks_note+="- ${check}: not configured"$'\n'
+      elif run_cmd_in_wt "$check" "$check_cmd"; then
+        checks_note+="- ${check}: passed"$'\n'
+      else
+        checks_note+="- ${check}: **failed** (see \`$STATE_DIR/logs/$check.log\` on the fixsmith host)"$'\n'
+      fi
+    done
+  else
+    run_cmd_in_wt lint "${LINT_CMD:-}" || escalate "lint failed in phase A (see $STATE_DIR/logs/lint.log)"
+    run_cmd_in_wt test "${TEST_CMD:-}" || escalate "tests failed in phase A (see $STATE_DIR/logs/test.log)"
+    if [ -n "${VERIFY_CMD:-}" ]; then
+      if ! run_cmd_in_wt verify "$VERIFY_CMD"; then
+        log "phase-a: VERIFY_CMD failed — one corrective pass (SPEC §5 step 7)"
+        task="$(jq -cn --argjson verdict "$verdict" \
+          --rawfile vout "$STATE_DIR/logs/verify.log" \
+          '{kind: "corrective", verdict: $verdict, verify_output: $vout}')"
+        fix_out="$(CC_CONTRACT_JQ="$(contract_jq_resolve)" CC_JSON_SCHEMA="$(contract_schema_resolve)" cc 'Read,Grep,Glob,Edit,Write' 20 \
+          "$(fixsmith_root)/prompts/resolve_finding.md" TASK_JSON="$task")"
+        run_cmd_in_wt lint "${LINT_CMD:-}" || escalate "lint failed after corrective pass (see $STATE_DIR/logs/lint.log)"
+        run_cmd_in_wt test "${TEST_CMD:-}" || escalate "tests failed after corrective pass (see $STATE_DIR/logs/test.log)"
+        run_cmd_in_wt verify "$VERIFY_CMD" || escalate "VERIFY_CMD failed after corrective pass (see $STATE_DIR/logs/verify.log)"
+      fi
     fi
   fi
 
@@ -266,9 +279,31 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   ticket_id="$(rr_get '.ticket.id')"
   ticket_url="$(rr_get '.ticket.url')"
   title="${PR_TITLE_PREFIX:-}${summary}"
+  [ "$tier" = "suggest" ] && title="${PR_TITLE_PREFIX:-}[suggestion] ${summary}"
+  local notice=""
+  if [ "$tier" = "suggest" ]; then
+    notice="## Suggested patch — not an auto-fix
+
+fixsmith's gate kept this incident below the auto-fix bar (${gate_reason}).
+This draft is a starting point for a human: check the root cause, then finish
+or discard the patch. No automated review loop runs on it.
+
+Checks on this patch:
+${checks_note}
+"
+  fi
+  if [ -n "$advisory" ]; then
+    notice+="## ⚠ Needs careful review
+
+The affected code touches risk-flagged areas: **${advisory}**. These flags are
+advisory in this project's configuration, so fixsmith attempted the fix; review
+it with that in mind.
+
+"
+  fi
   body="$(
     cat <<EOF
-## What broke
+${notice}## What broke
 
 $(printf '%s' "$verdict" | jq -r '.root_cause')
 
@@ -289,14 +324,24 @@ EOF
   [[ "$pr_number" =~ ^[0-9]+$ ]] || pr_number=0
   rr_set '.pr' "$(jq -n --argjson n "$pr_number" --arg u "$pr_url" '{number: $n, url: $u}')"
 
-  # -- 10. request review; status → awaiting_review ----------------------------------
-  gh_pr_comment "${pr_url:-$pr_number}" "@coderabbitai review"
-  rr_set '.status' 'awaiting_review'
+  # -- 10. labels; request review (fix) or stop (suggest) ----------------------------
+  if [ "$tier" = "suggest" ] && [ -n "${SUGGEST_LABEL-fixsmith:suggestion}" ]; then
+    gh_pr_add_label "${pr_url:-$pr_number}" "${SUGGEST_LABEL-fixsmith:suggestion}"
+  fi
+  if [ -n "$advisory" ] && [ -n "${REVIEW_LABEL-fixsmith:careful-review}" ]; then
+    gh_pr_add_label "${pr_url:-$pr_number}" "${REVIEW_LABEL-fixsmith:careful-review}"
+  fi
+  if [ "$tier" = "suggest" ]; then
+    rr_set '.status' 'suggested'
+  else
+    gh_pr_comment "${pr_url:-$pr_number}" "@coderabbitai review"
+    rr_set '.status' 'awaiting_review'
+  fi
   # No longer in flight — disarm before returning, since `run` calls this
   # in-process and would otherwise carry the trap into phase-b.
   trap - INT TERM
   trap run_lock_release EXIT
-  log "phase-a: complete for $key → awaiting_review (pr: ${pr_url:-dry-run})"
+  log "phase-a: complete for $key → $(rr_get '.status') (pr: ${pr_url:-dry-run})"
 }
 
 # findings_add_fingerprints — stdin: [{id,path,line,body},…] → same items plus
@@ -860,8 +905,8 @@ cmd_reset() { # <key> <branch> — unstick a run stranded mid-flight by a crash
     awaiting_review)
       die "reset: $key has an open PR (#$(rr_get '.pr.number')) — run phase-b, do not reset"
       ;;
-    done)
-      die "reset: $key is done — refusing to rewind a completed run"
+    done | suggested)
+      die "reset: $key is $status — refusing to rewind a completed run"
       ;;
     *) die "reset: $key has unrecognised status '$status'" ;;
   esac

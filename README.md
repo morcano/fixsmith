@@ -135,6 +135,9 @@ error (`die`) · `2` controlled escalation · `64` usage error.
 | `PROFILE` | `profiles/generic.env` | provides `TEST_CMD` / `LINT_CMD` (see `profiles/laravel.env`) |
 | `BASE_BRANCH` / `BRANCH_PREFIX` | `main` / `fix/` | branch `fix/<key>` is created from `origin/main` |
 | `CONF_THRESHOLD` | `0.8` | investigate confidence needed to auto-fix |
+| `HARD_BLOCK_FLAGS` | `payments migration secrets` | risk flags that always escalate; the other flags are advisory (fix proceeds, PR labelled). Empty = none blocked |
+| `SUGGEST_MODE` / `SUGGEST_THRESHOLD` | `pr` / `0.4` | below the auto-fix bar but located and at least this confident → draft PR with a suggested patch, no review loop. `off` = strict two-way gate |
+| `REVIEW_LABEL` / `SUGGEST_LABEL` | `fixsmith:careful-review` / `fixsmith:suggestion` | PR labels for advisory flags / suggestions (created if missing; empty = no label) |
 | `MAX_ROUNDS` | `3` | review-loop round cap |
 | `REVIEW_TIMEOUT_MIN` / `POLL_INTERVAL_SEC` | `30` / `60` | CodeRabbit polling |
 | `BUDGET_USD_PER_CALL` / `BUDGET_USD_PER_RUN` | `0` / `0` | hard spend caps; `0` = uncapped — set real caps on API-key auth only |
@@ -162,9 +165,11 @@ Summary of [SPEC §8](SPEC.md) — the full spec is normative:
   per-run budget cap aborts loudly.
   `--dangerously-skip-permissions` never appears in core paths.
 - **Draft PRs only.** No merging, no closing PRs, no deleting branches.
-- The **risk-flag stop list** (`config/risk-flags.md`: auth, payments,
-  migration, secrets, external_api) is injected into every judgment call;
-  flagged code is never auto-fixed and security findings always escalate.
+- The **risk flags** (`config/risk-flags.md`: auth, payments, migration,
+  secrets, external_api) and this project's hard-block/advisory split are
+  injected into every judgment call. Code under a hard-blocked flag
+  (`HARD_BLOCK_FLAGS`) is never auto-fixed; advisory flags let the fix proceed
+  as a draft PR labelled for careful review. Security findings always escalate.
 - Every guard failure is a **loud escalation**: ticket note + PR comment
   (`⚠ autopilot escalated: <reason>`) + `status: escalated` — never silent.
 - `DRY_RUN=1` exercises the entire pipeline while logging the exact

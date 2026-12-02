@@ -8,14 +8,20 @@ ${TASK_JSON}
 
 Task kinds you may receive:
 - kind "verdict": apply the verdict's fix_plan to the files it names.
+- kind "suggestion": the same, but the verdict fell short of the auto-fix bar
+  (low confidence or not judged auto-fixable). Write the best minimal patch
+  for the fix_plan anyway; a human reviews it as a suggestion. If the plan is
+  larger than a minimal diff, implement its smallest coherent first step and
+  say what remains in notes.
 - kind "corrective": a previous fix attempt failed external verification;
   verify_output contains the verifier's findings — address them.
 - kind "finding": a single review finding with a fix_prompt — apply exactly that.
 
 ## Rules
 
-- Never touch files in areas covered by the risk-flag stop list you were given.
-  If the task would require it, make no change and explain in notes.
+- Never touch files in areas covered by a hard-blocked risk flag you were
+  given. If the task would require it, make no change and explain in notes.
+  Areas under advisory flags may be changed when the task requires it.
 - Never weaken tests, delete failing assertions, or bypass validation to make
   checks pass.
 - Do not run git commands and do not commit; the caller verifies and commits.
