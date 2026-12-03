@@ -9,6 +9,9 @@ Read the incident file at: ${INCIDENT_JSON}
 It contains: source, title, description, stack_traces (may be empty), links.
 The incident key is: ${INCIDENT_KEY}
 
+Open fixsmith pull requests for other incidents are listed at: ${OPEN_PRS_JSON}
+(a JSON array of {key, pr_title, root_cause, files, pr}; may be empty).
+
 ## Steps
 
 1. Read the incident. Locate the failing code path in this repository — use
@@ -33,6 +36,11 @@ The incident key is: ${INCIDENT_KEY}
    - If the affected code touches any area described by the risk flags you
      were given, list every applicable flag in risk_flags.
 4. Write a fix plan: imperative steps for a minimal diff, naming exact files.
+5. Compare your root cause with the open pull requests. If one of them fixes
+   the same faulty code, so that merging it would also resolve this incident,
+   set duplicate_of to its key exactly as listed. Similar symptoms, the same
+   file, or the same third-party service are not enough on their own; the
+   underlying defect must be the same. Otherwise set duplicate_of to "".
 
 ## Output contract (SPEC §6.1)
 
@@ -47,7 +55,8 @@ before or after it:
   "auto_fixable": false,
   "files": ["relative/path/from/repo/root"],
   "risk_flags": [],
-  "fix_plan": "imperative steps, minimal diff"
+  "fix_plan": "imperative steps, minimal diff",
+  "duplicate_of": ""
 }
 
 Rules: confidence is a number between 0 and 1. risk_flags values may only be:

@@ -221,6 +221,75 @@ EOF
   [ "$(rr_get '.escalation.reason')" = "phase A gate failed: not auto-fixable; confidence 0.55 < threshold 0.8; risk flags (advisory): auth" ]
 }
 
+# Seed another incident's run with an open fixsmith PR (#77) for dedup tests.
+seed_open_pr_run() { # <status>
+  mkdir -p "$STATE_ROOT/sentry-shop-9z9"
+  jq '.key = "sentry-shop-9z9" | .external_id = "SHOP-9Z9"' "$FIX/incident_sentry.json" \
+    >"$STATE_ROOT/sentry-shop-9z9/incident.json"
+  rr_init sentry-shop-9z9 "$STATE_ROOT/sentry-shop-9z9/incident.json"
+  rr_set '.status' "$1"
+  rr_set '.pr' '{"number": 77, "url": "https://github.com/acme/shop/pull/77"}'
+  rr_set '.verdict' '{"pr_title": "Guard cart.total against an empty cart", "root_cause": "renderTotal lacks a null guard", "files": ["app.txt"]}'
+  export FAKE_GH_MAP="$TEST_TMP/gh.map"
+  cat >"$FAKE_GH_MAP" <<EOF
+--head fix/sentry-shop-9z9 |$FIX/gh_pr_count_1.txt|0
+pr list|$FIX/gh_pr_count_0.txt|0
+EOF
+}
+
+@test "phase-a same root cause as an open fixsmith PR: links it, opens no PR" {
+  seed_open_pr_run suggested
+  export FAKE_CLAUDE_ARGS_LOG="$TEST_TMP/claude.args"
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_duplicate.json
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "duplicate" ]
+  [ "$(rr_get '.duplicate_of.key')" = "sentry-shop-9z9" ]
+  [ "$(rr_get '.duplicate_of.pr.number')" = "77" ]
+  [ "$(rr_get '.budget.calls')" = "1" ] # no fix call
+  [[ "$output" == *"DRY_RUN: gh pr comment 77 --body"*"same\\ root\\ cause"* ]]
+  [[ "$output" != *"gh pr create"* ]]
+  [ ! -d "$STATE_ROOT/sentry-shop-4f2/wt" ]
+  # investigate saw the open PR it was matched against
+  jq -e '.[0].key == "sentry-shop-9z9"' "$STATE_ROOT/sentry-shop-4f2/open_prs.json"
+  grep -Fq "$STATE_ROOT/sentry-shop-4f2/open_prs.json" "$TEST_TMP/claude.args"
+  # a duplicate is not re-investigated by phase-b, and reset leaves it alone
+  run "$PIPELINE" reset SHOP-4F2
+  [ "$status" -eq 0 ]
+  [ "$(rr_get '.status')" = "duplicate" ]
+}
+
+@test "phase-a ignores duplicate_of when that run has no open PR" {
+  seed_open_pr_run suggested
+  cat >"$FAKE_GH_MAP" <<EOF
+pr list|$FIX/gh_pr_count_0.txt|0
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_duplicate.json
+Apply the fix described|$FIX/envelope_resolve_ok.json|$TEST_TMP/edit.sh
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"no open fixsmith PR — ignoring it"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+  [ "$(rr_get '.duplicate_of')" = "null" ]
+}
+
+@test "open-PR list skips this run, escalated runs and runs without a PR" {
+  seed_open_pr_run escalated
+  [ "$(rr_open_pr_runs sentry-shop-4f2)" = "[]" ]
+  RR_FILE="$STATE_ROOT/sentry-shop-9z9/run.json"
+  rr_set '.status' 'awaiting_review'
+  [ "$(rr_open_pr_runs sentry-shop-4f2 | jq -r '.[].key')" = "sentry-shop-9z9" ]
+  [ "$(rr_open_pr_runs sentry-shop-9z9)" = "[]" ]
+  rr_set '.pr' '{"number": 0, "url": ""}'
+  [ "$(rr_open_pr_runs sentry-shop-4f2)" = "[]" ]
+}
+
 @test "phase-a no-op fix escalates" {
   cat >"$FAKE_CLAUDE_MAP" <<EOF
 investigating a production incident|$FIX/envelope_verdict_pass.json

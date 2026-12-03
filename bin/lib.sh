@@ -338,6 +338,7 @@ rr_init() {
     rounds: [],
     escalation: null,
     gate: null,
+    duplicate_of: null,
     report: {path: "", delivered: false},
     budget: {usd_spent: 0, calls: 0}
   }' >"$RR_FILE"
@@ -369,6 +370,32 @@ rr_append_round() { # <round-json> — append one §6.3 round record
 rr_add_cost() { # <usd> — accumulate one judgment call's cost (SPEC §7)
   [ $# -eq 1 ] || die "usage: rr_add_cost <usd>"
   rr__update --argjson c "$1" ".budget.usd_spent += \$c | .budget.calls += 1"
+}
+
+# rr_open_pr_runs <exclude-key> → JSON array of the other runs whose fixsmith
+# PR is still open: [{key, pr_title, root_cause, files, pr}]. Investigate gets
+# this list so it can recognise an incident whose root cause an open PR already
+# fixes (§5 step 4a) — separate Sentry issues often share one bug. Read-only:
+# one `gh pr list` per candidate, so a PR a human closed drops out.
+rr_open_pr_runs() {
+  [ $# -eq 1 ] || die "usage: rr_open_pr_runs <exclude-key>"
+  local state_root f key out="[]" entry
+  state_root="${STATE_ROOT:-$(fixsmith_root)/state}"
+  for f in "$state_root"/*/run.json; do
+    [ -f "$f" ] || continue
+    entry="$(jq -c --arg ex "$1" '
+      select(.incident.key != $ex)
+      | select(.status | IN("awaiting_review", "resolving", "reporting", "done", "suggested"))
+      | select((.pr.number // 0) != 0)
+      | {key: .incident.key, pr_title: (.verdict.pr_title // ""),
+         root_cause: (.verdict.root_cause // ""), files: (.verdict.files // []), pr: .pr}' "$f")" ||
+      continue
+    [ -n "$entry" ] || continue
+    key="$(printf '%s' "$entry" | jq -r '.key')"
+    [ "$(gh_pr_list_open "${BRANCH_PREFIX:-}${key}" 2>/dev/null || echo 0)" != "0" ] || continue
+    out="$(jq -cn --argjson a "$out" --argjson e "$entry" '$a + [$e]')"
+  done
+  printf '%s' "$out"
 }
 
 rr_budget_exceeded() { # exit 0 iff budget.usd_spent > BUDGET_USD_PER_RUN
@@ -620,7 +647,8 @@ contract_jq_verdict() { # §6.1
     and (.auto_fixable | type == "boolean")
     and (.files | type == "array")
     and (.risk_flags | type == "array")
-    and (.fix_plan | type == "string")'
+    and (.fix_plan | type == "string")
+    and (.duplicate_of | type == "string")'
 }
 
 contract_jq_resolve() { # resolve_finding output (SPEC §4)
@@ -672,7 +700,7 @@ pr_title_sanitize() {
 
 contract_schema_verdict() { # §6.1
   printf '%s' '{"type":"object","additionalProperties":false,
-    "required":["incident_key","pr_title","root_cause","confidence","auto_fixable","files","risk_flags","fix_plan"],
+    "required":["incident_key","pr_title","root_cause","confidence","auto_fixable","files","risk_flags","fix_plan","duplicate_of"],
     "properties":{
       "incident_key":{"type":"string"},
       "pr_title":{"type":"string","minLength":1,"maxLength":72},
@@ -682,7 +710,8 @@ contract_schema_verdict() { # §6.1
       "files":{"type":"array","items":{"type":"string"}},
       "risk_flags":{"type":"array","items":{"type":"string",
         "enum":["auth","payments","migration","secrets","external_api"]}},
-      "fix_plan":{"type":"string"}}}'
+      "fix_plan":{"type":"string"},
+      "duplicate_of":{"type":"string"}}}'
 }
 
 contract_schema_resolve() { # resolve_finding output (SPEC §4)
@@ -719,19 +748,21 @@ contract_schema_lanes() { # §6.2
 
 # ------------------------------------------------------- gate (§5 step 5) ---
 
-# The §6.1 risk-flag vocabulary. HARD_BLOCK_FLAGS must be a subset of it.
-RISK_FLAGS_ALL="auth payments migration secrets external_api"
+# risk_flags_all → the §6.1 risk-flag vocabulary, space-separated.
+# HARD_BLOCK_FLAGS must be a subset of it.
+risk_flags_all() { printf '%s' "auth payments migration secrets external_api"; }
 
 # gate_hard_block_flags → the configured hard-block flags as a JSON array.
 # HARD_BLOCK_FLAGS unset → the conservative default (payments migration
 # secrets); set but empty → nothing is hard-blocked. Space- or comma-separated.
 # An unknown flag dies: a typo must not silently un-block an area.
 gate_hard_block_flags() {
-  local raw="${HARD_BLOCK_FLAGS-payments migration secrets}" flag out="[]"
+  local raw="${HARD_BLOCK_FLAGS-payments migration secrets}" flag out="[]" all
+  all="$(risk_flags_all)"
   for flag in ${raw//,/ }; do
-    case " $RISK_FLAGS_ALL " in
+    case " $all " in
       *" $flag "*) out="$(jq -cn --argjson a "$out" --arg f "$flag" '$a + [$f] | unique')" ;;
-      *) die "HARD_BLOCK_FLAGS: unknown risk flag '$flag' (allowed: $RISK_FLAGS_ALL)" ;;
+      *) die "HARD_BLOCK_FLAGS: unknown risk flag '$flag' (allowed: $all)" ;;
     esac
   done
   printf '%s' "$out"
@@ -798,7 +829,7 @@ risk_policy_text() {
   [ -f "$file" ] || die "missing risk-flag definitions: $file"
   hard="$(gate_hard_block_flags)" || return 1
   cat "$file"
-  jq -rn --argjson hard "$hard" --arg all "$RISK_FLAGS_ALL" '
+  jq -rn --argjson hard "$hard" --arg all "$(risk_flags_all)" '
     ($all | split(" ")) as $all
     | ([$all[] | select(IN($hard[]) | not)]) as $adv
     | "\n## Policy for this run\n\n"
@@ -1046,6 +1077,8 @@ slack_triage_notice() {
     | (if $url != "" then "<\($url)|\($id)>" else $id end) as $ref
     | if .status == "escalated" then
         "escalated:\(.escalation.at // "")\t:no_entry_sign: \($ref) — skipped: \((.escalation.reason // "no reason recorded") | .[0:200] | esc)"
+      elif .status == "duplicate" and (.duplicate_of.pr.url // "") != "" then
+        "duplicate:\(.duplicate_of.pr.url)\t:link: \($ref) — same root cause as \(.duplicate_of.key | esc), already covered by \(.duplicate_of.pr.url)"
       elif .status == "suggested" and (.pr.url // "") != "" then
         "suggested:\(.pr.url)\t:bulb: \($ref) — suggested patch for a human (\((.gate.reason // "below the auto-fix bar") | .[0:160] | esc)): \(.pr.url)"
       elif (.status | IN("awaiting_review", "resolving", "reporting")) and (.pr.url // "") != "" then

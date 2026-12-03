@@ -4,7 +4,7 @@
   "is_error": false,
   "duration_ms": 4200,
   "num_turns": 7,
-  "result": "{\"incident_key\":\"sentry-shop-4f2\",\"pr_title\":\"Retry the token refresh on a 429\",\"root_cause\":\"renderTotal dereferences cart.total without a null guard when the cart is empty.\",\"confidence\":0.92,\"auto_fixable\":true,\"files\":[\"app.txt\"],\"risk_flags\":[\"auth\",\"external_api\"],\"fix_plan\":\"Add a null guard before reading total in app.txt.\"}",
+  "result": "{\"incident_key\":\"sentry-shop-4f2\",\"pr_title\":\"Retry the token refresh on a 429\",\"root_cause\":\"renderTotal dereferences cart.total without a null guard when the cart is empty.\",\"confidence\":0.92,\"auto_fixable\":true,\"files\":[\"app.txt\"],\"risk_flags\":[\"auth\",\"external_api\"],\"fix_plan\":\"Add a null guard before reading total in app.txt.\",\"duplicate_of\":\"\"}",
   "total_cost_usd": 0.05,
   "session_id": "fake-session"
 }

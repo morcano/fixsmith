@@ -269,6 +269,13 @@ reply_setup() {
   [ -z "$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")" ]
 }
 
+@test "triage-thread notice links a duplicate to the PR that covers it" {
+  seed_run sentry-shop-4f2 duplicate \
+    '.incident.external_id = "SHOP-4F2" | .duplicate_of = {key: "sentry-shop-9z9", pr: {number: 77, url: "https://github.com/acme/shop/pull/77"}}'
+  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
+  [[ "$out" == "duplicate:https://github.com/acme/shop/pull/77"$'\t'":link: "*"same root cause as sentry-shop-9z9, already covered by https://github.com/acme/shop/pull/77" ]]
+}
+
 @test "triage-thread notice names advisory flags and suggested patches" {
   seed_run sentry-shop-4f2 awaiting_review \
     '.pr = {number: 42, url: "https://github.com/acme/shop/pull/42"} | .incident.external_id = "SHOP-4F2"
