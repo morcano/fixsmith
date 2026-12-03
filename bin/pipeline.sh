@@ -151,10 +151,11 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   STATE_DIR="$(_abspath "$(dirname "$run_file")")"
 
   # -- 1. idempotency gate (SPEC §5 Phase A step 1) --------------------------
+  local prev_status="" prev_ticket=""
   if [ -f "$run_file" ]; then
     rr_init "$key"
-    local prev_status
     prev_status="$(rr_get '.status')"
+    prev_ticket="$(rr_get '.ticket.id')"
     if [ "$prev_status" != "escalated" ] && [ "$prev_status" != "duplicate" ]; then
       log "phase-a: run.json for $key has status '$prev_status' — nothing to do"
       exit 0
@@ -169,9 +170,15 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
     log "phase-a: an open PR for $branch already exists — nothing to do"
     exit 0
   fi
+  # A retried run finds the ticket it created itself; only someone else's ticket
+  # means the incident is already handled (ensure_ticket reuses ours).
   if tid="$(tracker::find_by_tag "$key")"; then
-    log "phase-a: ticket $tid tagged $key already exists — nothing to do"
-    exit 0
+    if [ -n "$prev_status" ] && [ "$tid" = "$prev_ticket" ]; then
+      log "phase-a: ticket $tid tagged $key is this run's own — reusing it on retry"
+    else
+      log "phase-a: ticket $tid tagged $key already exists — nothing to do"
+      exit 0
+    fi
   fi
 
   # -- 2. fetch incident ------------------------------------------------------
@@ -215,6 +222,12 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   dup="$(printf '%s' "$verdict" | jq -r '.duplicate_of')"
   if [ -n "$dup" ]; then
     dup_entry="$(printf '%s' "$open_runs" | jq -c --arg k "$dup" 'map(select(.key == $k)) | first // empty')"
+    # The list was read before the (minutes-long) investigate call: re-check that
+    # the covering PR is still open right before relying on it.
+    if [ -n "$dup_entry" ] && [ "$(gh_pr_list_open "${BRANCH_PREFIX}${dup}")" = "0" ]; then
+      log "WARN: phase-a: $dup's PR closed during investigation — handling $key on its own"
+      dup_entry=""
+    fi
     if [ -z "$dup_entry" ]; then
       log "WARN: phase-a: verdict names duplicate_of '$dup', which has no open fixsmith PR — ignoring it"
     else

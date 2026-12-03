@@ -262,6 +262,50 @@ EOF
   [ "$(rr_get '.status')" = "duplicate" ]
 }
 
+@test "phase-a handles the incident itself when the covering PR closed mid-investigation" {
+  seed_open_pr_run suggested
+  # open when listed, closed by the re-check after investigate
+  cat >"$FAKE_GH_MAP" <<EOF
+once:--head fix/sentry-shop-9z9 |$FIX/gh_pr_count_1.txt|0
+pr list|$FIX/gh_pr_count_0.txt|0
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_duplicate.json
+Apply the fix described|$FIX/envelope_resolve_ok.json|$TEST_TMP/edit.sh
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PR closed during investigation"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+  [ "$(rr_get '.duplicate_of')" = "null" ]
+}
+
+@test "phase-a retry reuses the run's own key-tagged ticket" {
+  export TRACKER=clickup CLICKUP_LIST_ID=901100
+  cat >"$FAKE_CURL_MAP" <<EOF
+/list/901100/task|$FIX/clickup_task_list.json|0
+/shortids/SHOP-4F2/|$FIX/sentry_shortid.json|0
+/issues/1234501/events/latest/|$FIX/sentry_event_latest.json|0
+/issues/1234501/|$FIX/sentry_issue.json|0
+EOF
+  mkdir -p "$STATE_ROOT/sentry-shop-4f2"
+  RR_FILE=""
+  rr_init sentry-shop-4f2
+  rr_set '.status' 'escalated'
+  # someone else's ticket tagged with the key still stops the run
+  rr_set '.ticket' '{"id": "other", "url": ""}'
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"already exists — nothing to do"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  rr_set '.ticket' '{"id": "86d3p8vyr", "url": ""}'
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ticket 86d3p8vyr tagged sentry-shop-4f2 is this run's own"* ]]
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+}
+
 @test "phase-a ignores duplicate_of when that run has no open PR" {
   seed_open_pr_run suggested
   cat >"$FAKE_GH_MAP" <<EOF
@@ -279,10 +323,12 @@ EOF
   [ "$(rr_get '.duplicate_of')" = "null" ]
 }
 
-@test "open-PR list skips this run, escalated runs and runs without a PR" {
-  seed_open_pr_run escalated
-  [ "$(rr_open_pr_runs sentry-shop-4f2)" = "[]" ]
+@test "open-PR list skips this run, PR-less runs and pre-PR escalations" {
+  seed_open_pr_run escalated # escalated in review: its PR is still open
+  [ "$(rr_open_pr_runs sentry-shop-4f2 | jq -r '.[].key')" = "sentry-shop-9z9" ]
   RR_FILE="$STATE_ROOT/sentry-shop-9z9/run.json"
+  rr_set '.status' 'phase_a'
+  [ "$(rr_open_pr_runs sentry-shop-4f2)" = "[]" ]
   rr_set '.status' 'awaiting_review'
   [ "$(rr_open_pr_runs sentry-shop-4f2 | jq -r '.[].key')" = "sentry-shop-9z9" ]
   [ "$(rr_open_pr_runs sentry-shop-9z9)" = "[]" ]

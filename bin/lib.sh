@@ -376,7 +376,8 @@ rr_add_cost() { # <usd> — accumulate one judgment call's cost (SPEC §7)
 # PR is still open: [{key, pr_title, root_cause, files, pr}]. Investigate gets
 # this list so it can recognise an incident whose root cause an open PR already
 # fixes (§5 step 4a) — separate Sentry issues often share one bug. Read-only:
-# one `gh pr list` per candidate, so a PR a human closed drops out.
+# one `gh pr list` per candidate, so a PR a human closed drops out. Escalated
+# runs count too: a review-loop escalation leaves its PR open.
 rr_open_pr_runs() {
   [ $# -eq 1 ] || die "usage: rr_open_pr_runs <exclude-key>"
   local state_root f key out="[]" entry
@@ -385,7 +386,7 @@ rr_open_pr_runs() {
     [ -f "$f" ] || continue
     entry="$(jq -c --arg ex "$1" '
       select(.incident.key != $ex)
-      | select(.status | IN("awaiting_review", "resolving", "reporting", "done", "suggested"))
+      | select(.status | IN("awaiting_review", "resolving", "reporting", "done", "suggested", "escalated"))
       | select((.pr.number // 0) != 0)
       | {key: .incident.key, pr_title: (.verdict.pr_title // ""),
          root_cause: (.verdict.root_cause // ""), files: (.verdict.files // []), pr: .pr}' "$f")" ||

@@ -180,7 +180,10 @@ the state dir, the branch suffix, the ticket tag, and the PR marker.
    should also resolve this incident, clean up the worktree, set status
    `duplicate`, exit 0. A key not on the list is ignored with a warning.
    `duplicate` is re-enterable like `escalated` (step 1, `scan` with
-   `SCAN_RETRY_ESCALATED=1`).
+   `SCAN_RETRY_ESCALATED=1`). The covering PR is re-checked as open right before
+   recording, since investigate takes minutes. On a retry of an `escalated` or
+   `duplicate` run, step 1's tracker-tag check accepts the run's own recorded
+   ticket instead of treating it as someone else's.
 5. **Gate** (deterministic, in bash: `gate_decide`, recorded as `run.json.gate`).
    Risk flags split into *hard-blocked* (`HARD_BLOCK_FLAGS`) and *advisory* (the
    rest). Tiers, first match wins:
