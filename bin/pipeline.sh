@@ -151,15 +151,16 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   STATE_DIR="$(_abspath "$(dirname "$run_file")")"
 
   # -- 1. idempotency gate (SPEC §5 Phase A step 1) --------------------------
+  local prev_status="" prev_ticket=""
   if [ -f "$run_file" ]; then
     rr_init "$key"
-    local prev_status
     prev_status="$(rr_get '.status')"
-    if [ "$prev_status" != "escalated" ]; then
+    prev_ticket="$(rr_get '.ticket.id')"
+    if [ "$prev_status" != "escalated" ] && [ "$prev_status" != "duplicate" ]; then
       log "phase-a: run.json for $key has status '$prev_status' — nothing to do"
       exit 0
     fi
-    log "phase-a: previous run escalated — retrying $key"
+    log "phase-a: previous run $prev_status — retrying $key"
   fi
   if git -C "$PROJECT_PATH" show-ref --verify --quiet "refs/heads/$branch"; then
     log "phase-a: branch $branch already exists in $PROJECT_PATH — nothing to do"
@@ -169,9 +170,15 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
     log "phase-a: an open PR for $branch already exists — nothing to do"
     exit 0
   fi
+  # A retried run finds the ticket it created itself; only someone else's ticket
+  # means the incident is already handled (ensure_ticket reuses ours).
   if tid="$(tracker::find_by_tag "$key")"; then
-    log "phase-a: ticket $tid tagged $key already exists — nothing to do"
-    exit 0
+    if [ -n "$prev_status" ] && [ "$tid" = "$prev_ticket" ]; then
+      log "phase-a: ticket $tid tagged $key is this run's own — reusing it on retry"
+    else
+      log "phase-a: ticket $tid tagged $key already exists — nothing to do"
+      exit 0
+    fi
   fi
 
   # -- 2. fetch incident ------------------------------------------------------
@@ -183,6 +190,7 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   rr_init "$key" "$STATE_DIR/incident.json"
   rr_set '.status' 'phase_a'
   rr_set '.escalation' 'null'
+  rr_set '.duplicate_of' 'null'
   # From here the run is in flight: every exit path must leave .status somewhere
   # step 1 can re-enter (SPEC §12). Armed only after the gates above, so an
   # idempotent skip is never mistaken for a crash. INT/TERM are routed through
@@ -198,11 +206,56 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   log "phase-a: worktree at $WT on branch $branch"
 
   # -- 4. investigate (judgment, read-only; SPEC §8) ---------------------------
-  local verdict
+  local verdict open_runs
+  open_runs="$(rr_open_pr_runs "$key")"
+  printf '%s\n' "$open_runs" >"$STATE_DIR/open_prs.json"
   verdict="$(CC_CONTRACT_JQ="$(contract_jq_verdict)" CC_JSON_SCHEMA="$(contract_schema_verdict)" cc 'Read,Grep,Glob' 20 \
     "$(fixsmith_root)/prompts/investigate.md" \
-    INCIDENT_JSON="$STATE_DIR/incident.json" INCIDENT_KEY="$key")"
+    INCIDENT_JSON="$STATE_DIR/incident.json" INCIDENT_KEY="$key" \
+    OPEN_PRS_JSON="$STATE_DIR/open_prs.json")"
   rr_set '.verdict' "$verdict"
+
+  # -- 4a. same root cause as an open fixsmith PR → link, don't open another ------
+  # Separate incidents (e.g. several Sentry groups) often share one bug. Only a
+  # key from the open-PR list counts, so a hallucinated key can't hide an incident.
+  local dup dup_entry
+  dup="$(printf '%s' "$verdict" | jq -r '.duplicate_of')"
+  if [ -n "$dup" ]; then
+    dup_entry="$(printf '%s' "$open_runs" | jq -c --arg k "$dup" 'map(select(.key == $k)) | first // empty')"
+    # The list was read before the (minutes-long) investigate call: re-check that
+    # the covering PR is still open right before relying on it.
+    # A failed lookup counts as not open: never link to a PR we can't confirm.
+    if [ -n "$dup_entry" ]; then
+      local open_count
+      open_count="$(gh_pr_list_open "${BRANCH_PREFIX}${dup}")" || open_count=0
+      if [ "${open_count:-0}" = "0" ]; then
+        log "WARN: phase-a: $dup's PR is closed or could not be confirmed open — handling $key on its own"
+        dup_entry=""
+      fi
+    fi
+    if [ -z "$dup_entry" ]; then
+      log "WARN: phase-a: verdict names duplicate_of '$dup', which has no open fixsmith PR — ignoring it"
+    else
+      local dup_pr incident_url
+      dup_pr="$(printf '%s' "$dup_entry" | jq -r '.pr.url // .pr.number')"
+      incident_url="$(jq -r '.url' "$STATE_DIR/incident.json")"
+      log "phase-a: $key has the same root cause as $dup — linking to its PR $dup_pr instead of opening another"
+      ensure_ticket "$key" "$STATE_DIR/incident.json" "$verdict"
+      tid="$(rr_get '.ticket.id')"
+      [ -z "$tid" ] || tracker::comment "$tid" "Same root cause as $dup — covered by its PR: $dup_pr" ||
+        log "WARN: could not note the duplicate on ticket $tid"
+      gh_pr_comment "$(printf '%s' "$dup_entry" | jq -r '.pr.number')" \
+        "fixsmith: ${incident_url:-$key} ($key) has the same root cause, so this PR should resolve it too." ||
+        log "WARN: could not note $key on PR $dup_pr"
+      rr_set '.duplicate_of' "$(printf '%s' "$dup_entry" | jq -c '{key, pr}')"
+      wt_cleanup "$key" "$branch"
+      rr_set '.status' 'duplicate'
+      trap - INT TERM
+      trap run_lock_release EXIT
+      log "phase-a: complete for $key → duplicate of $dup"
+      return 0
+    fi
+  fi
 
   # -- 5. deterministic gate: fix | suggest | escalate (SPEC §5 step 5) ---------
   local gate tier gate_reason advisory
@@ -533,6 +586,21 @@ cmd_phase_b() { # <key> — SPEC §5 Phase B: resumable, bounded wait/triage/fix
   if [ "$pr_number" = "0" ] || [ "$pr_number" = "null" ]; then
     die "phase-b: no PR recorded for $key (phase A must complete in real mode first)"
   fi
+  # A human may have closed or merged the PR (e.g. closing a duplicate). Stop
+  # there instead of triaging and pushing to a PR nobody will merge.
+  local pr_state
+  pr_state="$(gh pr view --json state "$pr_number" -R "$(gh_repo)" 2>/dev/null | jq -r '.state // ""' 2>/dev/null || true)"
+  case "$pr_state" in
+    CLOSED)
+      escalate__record "PR #$pr_number was closed without merging — review loop stopped"
+      exit 0
+      ;;
+    MERGED)
+      log "phase-b: PR #$pr_number is already merged — nothing left to review for $key"
+      rr_set '.status' 'done'
+      exit 0
+      ;;
+  esac
   branch="${BRANCH_PREFIX}${key}"
   WT="$(wt_ensure "$key" "$branch")"
   rr_set '.status' 'resolving'
@@ -675,8 +743,8 @@ cmd_scan() {
     if [ "${SCAN_RETRY_ESCALATED:-0}" != "1" ]; then
       ref_key="$(scan_ref_key "$src" "$ref")"
       run_file="$(rr_path "$ref_key")"
-      if [ -f "$run_file" ] && [ "$(jq -r '.status' "$run_file")" = "escalated" ]; then
-        log "scan: $ref already escalated ($(jq -r '.escalation.reason // "?"' "$run_file" | head -c 120)) — skipping; set SCAN_RETRY_ESCALATED=1 or run phase-a to retry"
+      if [ -f "$run_file" ] && [[ "$(jq -r '.status' "$run_file")" =~ ^(escalated|duplicate)$ ]]; then
+        log "scan: $ref already $(jq -r '.status' "$run_file") ($(jq -r '.escalation.reason // .duplicate_of.key // "?"' "$run_file" | head -c 120)) — skipping; set SCAN_RETRY_ESCALATED=1 or run phase-a to retry"
         skipped=$((skipped + 1))
         continue
       fi
@@ -898,8 +966,8 @@ cmd_reset() { # <key> <branch> — unstick a run stranded mid-flight by a crash
   # that already happened (SPEC §12).
   case "$status" in
     phase_a | resolving | reporting) ;;
-    escalated)
-      log "reset: $key is already escalated — phase-a will retry it as-is; nothing to do"
+    escalated | duplicate)
+      log "reset: $key is already $status — phase-a will retry it as-is; nothing to do"
       return 0
       ;;
     awaiting_review)

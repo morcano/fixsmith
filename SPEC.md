@@ -171,7 +171,19 @@ the state dir, the branch suffix, the ticket tag, and the PR marker.
 3. **Worktree**: `git -C $PROJECT_PATH worktree add -b ${BRANCH_PREFIX}<KEY> <WT>
    origin/${BASE_BRANCH}`.
 4. **Investigate** (judgment): run `prompts/investigate.md` with cwd = worktree,
-   read-only tools. Input: path to `incident.json`. Output: verdict JSON → run.json.
+   read-only tools. Input: path to `incident.json` and to `open_prs.json`, the
+   other runs whose fixsmith PR is still open (`rr_open_pr_runs`: key, title, root
+   cause, files, PR). Output: verdict JSON → run.json.
+4a. **Same root cause** (deterministic check of a judgment): when
+   `verdict.duplicate_of` names a key from that open-PR list, record
+   `run.json.duplicate_of = {key, pr}`, note the ticket, comment on that PR that it
+   should also resolve this incident, clean up the worktree, set status
+   `duplicate`, exit 0. A key not on the list is ignored with a warning.
+   `duplicate` is re-enterable like `escalated` (step 1, `scan` with
+   `SCAN_RETRY_ESCALATED=1`). The covering PR is re-checked as open right before
+   recording, since investigate takes minutes. On a retry of an `escalated` or
+   `duplicate` run, step 1's tracker-tag check accepts the run's own recorded
+   ticket instead of treating it as someone else's.
 5. **Gate** (deterministic, in bash: `gate_decide`, recorded as `run.json.gate`).
    Risk flags split into *hard-blocked* (`HARD_BLOCK_FLAGS`) and *advisory* (the
    rest). Tiers, first match wins:
@@ -295,9 +307,13 @@ the same commit. Judgment prompts must demand **JSON only, no prose, no code fen
   "auto_fixable": true,
   "files": ["relative/path.php"],
   "risk_flags": [],
-  "fix_plan": "imperative steps, minimal diff"
+  "fix_plan": "imperative steps, minimal diff",
+  "duplicate_of": ""
 }
 ```
+`duplicate_of` is the key of another run whose open fixsmith PR fixes the same
+defect (from the open-PR list investigate is given, §5 step 4a), or `""`.
+
 `risk_flags` values: `auth`, `payments`, `migration`, `secrets`, `external_api`.
 
 `pr_title` is the subject line for the commit and the draft PR: one line,
@@ -325,11 +341,12 @@ asked to respect is not a bound the model is guaranteed to respect.
 ```json
 {
   "incident": {"source": "", "external_id": "", "key": "", "url": ""},
-  "status": "phase_a|awaiting_review|resolving|reporting|done|escalated|suggested",
+  "status": "phase_a|awaiting_review|resolving|reporting|done|escalated|suggested|duplicate",
   "verdict": {}, "ticket": {"id": "", "url": ""}, "pr": {"number": 0, "url": ""},
   "rounds": [{"n": 1, "digest": "sha256", "fixed": 0, "acked": 0, "commit": ""}],
   "escalation": null,
   "gate": null,
+  "duplicate_of": null,
   "report": {"path": "", "delivered": false},
   "budget": {"usd_spent": 0.0, "calls": 0}
 }
@@ -343,7 +360,7 @@ asked to respect is not a bound the model is guaranteed to respect.
 
 Optional `notify.slack` (absent until first set) holds the notice id the run
 was last announced with in the Slack triage thread (`escalated:<at>`,
-`pr:<url>`, `suggested:<url>`, `done:<url>`); a scan posts a line only when the id changes.
+`pr:<url>`, `suggested:<url>`, `duplicate:<url>`, `done:<url>`); a scan posts a line only when the id changes.
 
 ### 6.4 report narrative (write_report)
 
@@ -675,3 +692,14 @@ Append entries here instead of silently deviating from the spec. Format:
   previous gate exactly. Kept conservative: hard-blocked flags still veto
   everything, code that was not located never becomes a suggestion, and a
   suggestion never enters the automated review loop.
+- [2026-12-03] Field report: one sweep opened three identical `[suggestion]`
+  PRs and two PRs for one relation bug. Each was a different Sentry group
+  (one triage item often lists several groups with one root cause), so every
+  per-key idempotency check in step 1 passed correctly. Added step 4a:
+  investigate receives the open fixsmith PRs and names a `duplicate_of`; bash
+  only accepts a key from that list, links the incident to that PR and opens
+  nothing (status `duplicate`). Chose judgment (same defect) over a file-overlap
+  rule, which would merge unrelated bugs in one large file. Phase B now checks
+  the PR state first: a PR a human closed is recorded as an escalation and the
+  loop stops; a merged one is marked `done`. That is the cleanup path for the
+  existing duplicates: close them on GitHub, and the next tick stops their runs.

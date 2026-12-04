@@ -404,3 +404,23 @@ EOF
   [ "$status" -eq 1 ]
   [[ "$output" == *"tick takes no arguments"* ]]
 }
+
+@test "phase-b stops when a human closed the PR" {
+  printf '%s\n' "--json state 42|$FIX/gh_pr_view_closed.json|0" | cat - "$FAKE_GH_MAP" >"$TEST_TMP/gh.map2"
+  mv "$TEST_TMP/gh.map2" "$FAKE_GH_MAP"
+  run "$PIPELINE" phase-b SHOP-4F2
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "escalated" ]
+  [[ "$(rr_get '.escalation.reason')" == "PR #42 was closed without merging"* ]]
+  [[ "$output" != *"triaging"* ]]
+}
+
+@test "phase-b marks a merged PR done without triaging" {
+  printf '%s\n' "--json state 42|$FIX/gh_pr_view_merged.json|0" | cat - "$FAKE_GH_MAP" >"$TEST_TMP/gh.map2"
+  mv "$TEST_TMP/gh.map2" "$FAKE_GH_MAP"
+  run "$PIPELINE" phase-b SHOP-4F2
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "done" ]
+}

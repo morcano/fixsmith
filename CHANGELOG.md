@@ -6,6 +6,14 @@ All notable changes to fixsmith are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Duplicate PRs for one bug.** Separate incidents with the same root cause
+  (e.g. several Sentry groups in one triage item) each got their own PR.
+  Investigate now sees fixsmith's open PRs; an incident whose defect one of
+  them already fixes is linked to it (PR comment, status `duplicate`) instead
+  of opening another. Phase B stops on a PR a human closed or merged.
+
 ### Changed
 
 - **Three-tier phase-A gate.** Risk flags are now hard-blocked
