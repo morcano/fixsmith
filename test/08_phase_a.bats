@@ -18,7 +18,7 @@ setup() {
   export FAKE_CURL_MAP="$TEST_TMP/curl.map"
   export FAKE_CLAUDE_MAP="$TEST_TMP/claude.map"
   export FAKE_GH_STDOUT="$TEST_TMP/gh.stdout"
-  printf '0' >"$FAKE_GH_STDOUT" # gh pr list --jq length → no open PRs
+  printf '[]' >"$FAKE_GH_STDOUT" # gh pr list --json number,headRefName → no open PRs
 
   # sentry fixture endpoints (events line must precede the /issues/ line)
   cat >"$FAKE_CURL_MAP" <<EOF
@@ -99,10 +99,28 @@ EOF
 }
 
 @test "phase-a idempotency: open PR exits 0" {
-  printf '1' >"$FAKE_GH_STDOUT"
+  printf '[{"number":5,"headRefName":"fix/sentry-shop-4f2"}]' >"$FAKE_GH_STDOUT"
   run "$PIPELINE" phase-a SHOP-4F2
   [ "$status" -eq 0 ]
   [[ "$output" == *"open PR"*"nothing to do"* ]]
+}
+
+@test "phase-a stops loudly when the open-PR lookup fails (gh signed out, GitHub down)" {
+  : >"$FAKE_GH_STDOUT"
+  export FAKE_GH_EXIT=1
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FATAL: phase-a: could not list open PRs in acme/shop"* ]]
+  [[ "$output" != *"nothing to do"* ]]
+  [ ! -e "$STATE_ROOT/sentry-shop-4f2/run.json" ] # nothing started, so the next sweep retries
+  [ ! -e "$STATE_ROOT/sentry-shop-4f2/.lock" ]
+}
+
+@test "phase-a treats a non-list answer from the open-PR lookup as a failure" {
+  printf 'rate limit exceeded' >"$FAKE_GH_STDOUT"
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not list open PRs"* ]]
 }
 
 @test "phase-a idempotency: ticket tagged with the key exits 0" {
@@ -243,13 +261,13 @@ seed_open_pr_run() { # <status>
   rr_set '.verdict' '{"pr_title": "Guard cart.total against an empty cart", "root_cause": "renderTotal lacks a null guard", "files": ["app.txt"]}'
   export FAKE_GH_MAP="$TEST_TMP/gh.map"
   cat >"$FAKE_GH_MAP" <<EOF
+headRefName|$FIX/gh_open_prs_77.json|0
 --head fix/sentry-shop-9z9 |$FIX/gh_pr_count_1.txt|0
-pr list|$FIX/gh_pr_count_0.txt|0
 EOF
 }
 
 @test "phase-a same root cause as an open fixsmith PR: links it, opens no PR" {
-  seed_open_pr_run suggested
+  seed_open_pr_run awaiting_review
   export FAKE_CLAUDE_ARGS_LOG="$TEST_TMP/claude.args"
   cat >"$FAKE_CLAUDE_MAP" <<EOF
 investigating a production incident|$FIX/envelope_verdict_duplicate.json
@@ -274,11 +292,11 @@ EOF
 }
 
 @test "phase-a handles the incident itself when the covering PR closed mid-investigation" {
-  seed_open_pr_run suggested
+  seed_open_pr_run awaiting_review
   # open when listed, closed by the re-check after investigate
   cat >"$FAKE_GH_MAP" <<EOF
-once:--head fix/sentry-shop-9z9 |$FIX/gh_pr_count_1.txt|0
-pr list|$FIX/gh_pr_count_0.txt|0
+headRefName|$FIX/gh_open_prs_77.json|0
+--head fix/sentry-shop-9z9 |$FIX/gh_pr_count_0.txt|0
 EOF
   cat >"$FAKE_CLAUDE_MAP" <<EOF
 investigating a production incident|$FIX/envelope_verdict_duplicate.json
@@ -293,12 +311,11 @@ EOF
 }
 
 @test "phase-a handles the incident itself when the covering-PR re-check fails" {
-  seed_open_pr_run suggested
+  seed_open_pr_run awaiting_review
   # open when listed; the re-check after investigate errors out (GitHub down)
   cat >"$FAKE_GH_MAP" <<EOF
-once:--head fix/sentry-shop-9z9 |$FIX/gh_pr_count_1.txt|0
+headRefName|$FIX/gh_open_prs_77.json|0
 --head fix/sentry-shop-9z9 ||1
-pr list|$FIX/gh_pr_count_0.txt|0
 EOF
   cat >"$FAKE_CLAUDE_MAP" <<EOF
 investigating a production incident|$FIX/envelope_verdict_duplicate.json
@@ -309,6 +326,53 @@ EOF
   [[ "$output" == *"could not be confirmed open"* ]]
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ "$(rr_get '.status')" = "awaiting_review" ]
+  [ "$(rr_get '.duplicate_of')" = "null" ]
+}
+
+@test "phase-a opens its own fix when the matching PR is only a suggestion" {
+  seed_open_pr_run suggested
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_duplicate.json
+Apply the fix described|$FIX/envelope_resolve_ok.json|$TEST_TMP/edit.sh
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"passes the auto-fix bar"*"(run status: suggested)"*"opening a fix instead of linking"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+  [ "$(rr_get '.duplicate_of')" = "null" ]
+  # both PRs point at each other
+  [[ "$output" == *"DRY_RUN: gh pr create"*"Same root cause as: https://github.com/acme/shop/pull/77 (sentry-shop-9z9, run status: suggested)"* ]]
+  # %q quotes the body per locale (\-escaped spaces under UTF-8, $'…' under C)
+  [[ "$output" =~ DRY_RUN:\ gh\ pr\ comment\ 77\ --body.*may\\?\ supersede ]]
+}
+
+@test "phase-a still links a suggestion-tier incident to a matching suggestion PR" {
+  seed_open_pr_run suggested
+  jq '.result |= (fromjson | .confidence = 0.6 | tojson)' "$FIX/envelope_verdict_duplicate.json" >"$TEST_TMP/dup_mid.json"
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$TEST_TMP/dup_mid.json
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "duplicate" ]
+  [ "$(rr_get '.gate.tier')" = "suggest" ]
+  [[ "$output" != *"gh pr create"* ]]
+}
+
+@test "phase-a does not link a duplicate named below the suggestion floor" {
+  seed_open_pr_run awaiting_review
+  jq '.result |= (fromjson | .confidence = 0.3 | tojson)' "$FIX/envelope_verdict_duplicate.json" >"$TEST_TMP/dup_low.json"
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$TEST_TMP/dup_low.json
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"at confidence 0.3, below SUGGEST_THRESHOLD — too unsure to link"* ]]
+  [[ "$output" != *"gh pr comment 77"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "escalated" ]
   [ "$(rr_get '.duplicate_of')" = "null" ]
 }
 
@@ -340,7 +404,7 @@ EOF
 @test "phase-a ignores duplicate_of when that run has no open PR" {
   seed_open_pr_run suggested
   cat >"$FAKE_GH_MAP" <<EOF
-pr list|$FIX/gh_pr_count_0.txt|0
+headRefName|$FIX/gh_open_prs_none.json|0
 EOF
   cat >"$FAKE_CLAUDE_MAP" <<EOF
 investigating a production incident|$FIX/envelope_verdict_duplicate.json
@@ -356,15 +420,22 @@ EOF
 
 @test "open-PR list skips this run, PR-less runs and pre-PR escalations" {
   seed_open_pr_run escalated # escalated in review: its PR is still open
-  [ "$(rr_open_pr_runs sentry-shop-4f2 | jq -r '.[].key')" = "sentry-shop-9z9" ]
+  open="$(cat "$FIX/gh_open_prs_77.json")"
+  [ "$(rr_open_pr_runs sentry-shop-4f2 "$open" | jq -r '.[].key')" = "sentry-shop-9z9" ]
   RR_FILE="$STATE_ROOT/sentry-shop-9z9/run.json"
   rr_set '.status' 'phase_a'
-  [ "$(rr_open_pr_runs sentry-shop-4f2)" = "[]" ]
+  [ "$(rr_open_pr_runs sentry-shop-4f2 "$open")" = "[]" ]
   rr_set '.status' 'awaiting_review'
-  [ "$(rr_open_pr_runs sentry-shop-4f2 | jq -r '.[].key')" = "sentry-shop-9z9" ]
-  [ "$(rr_open_pr_runs sentry-shop-9z9)" = "[]" ]
+  [ "$(rr_open_pr_runs sentry-shop-4f2 "$open" | jq -r '.[].key')" = "sentry-shop-9z9" ]
+  [ "$(rr_open_pr_runs sentry-shop-9z9 "$open")" = "[]" ]
   rr_set '.pr' '{"number": 0, "url": ""}'
-  [ "$(rr_open_pr_runs sentry-shop-4f2)" = "[]" ]
+  [ "$(rr_open_pr_runs sentry-shop-4f2 "$open")" = "[]" ]
+  # a PR that is no longer on the open list drops out, with no lookup of its own
+  rr_set '.pr' '{"number": 77, "url": "https://github.com/acme/shop/pull/77"}'
+  : >"$FAKE_GH_LOG"
+  [ "$(rr_open_pr_runs sentry-shop-4f2 '[]')" = "[]" ]
+  [ "$(rr_open_pr_runs sentry-shop-4f2 "$open" | jq -r '.[0].status')" = "awaiting_review" ]
+  [ ! -s "$FAKE_GH_LOG" ]
 }
 
 @test "phase-a no-op fix escalates" {
@@ -387,6 +458,113 @@ EOF
   [[ "$(rr_get '.escalation.reason')" == *"lint failed in phase A"* ]]
   [ -d "$STATE_ROOT/sentry-shop-4f2/wt" ]
   [ -f "$STATE_ROOT/sentry-shop-4f2/logs/lint.log" ]
+}
+
+@test "phase-a retries a run that escalated after the fix step (failed checks)" {
+  export LINT_CMD=false
+  printf 'printf "\\000\\001bin" >blob.bin\n' >>"$TEST_TMP/edit.sh" # a binary change too
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 2 ]
+  export LINT_CMD=true
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"clearing the earlier attempt's worktree and its still-empty branch fix/sentry-shop-4f2"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+  [ "$(rr_get '.escalation')" = "null" ]
+  # the rejected diff is kept for whoever wants to see why it failed
+  grep -Fq 'null guard added' "$STATE_ROOT/sentry-shop-4f2/logs/previous-attempt.patch"
+  grep -Fq 'GIT binary patch' "$STATE_ROOT/sentry-shop-4f2/logs/previous-attempt.patch"
+  [ "$(git -C "$STATE_ROOT/sentry-shop-4f2/wt" rev-list --count main..HEAD)" = "1" ]
+}
+
+@test "phase-a retries an empty leftover branch even after the base moved on" {
+  export LINT_CMD=false
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 2 ]
+  old_tip="$(git -C "$PROJECT_PATH" rev-parse refs/heads/fix/sentry-shop-4f2)"
+  # origin/main advances; the leftover branch still has nothing of its own
+  git -C "$PROJECT_PATH" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m "upstream moved"
+  git -C "$PROJECT_PATH" update-ref refs/remotes/origin/main HEAD
+  export LINT_CMD=true
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"clearing the earlier attempt's worktree"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+  [ "$(git -C "$PROJECT_PATH" rev-parse refs/heads/fix/sentry-shop-4f2)" != "$old_tip" ]
+}
+
+@test "phase-a retry keeps the earlier attempt when its diff cannot be saved" {
+  export LINT_CMD=false
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 2 ]
+  # make the patch path unwritable: a directory sits where the file should go
+  mkdir -p "$STATE_ROOT/sentry-shop-4f2/logs/previous-attempt.patch"
+  export LINT_CMD=true
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not save the earlier attempt's diff"* ]]
+  [ -d "$STATE_ROOT/sentry-shop-4f2/wt" ]
+  grep -Fq 'null guard added' "$STATE_ROOT/sentry-shop-4f2/wt/app.txt"
+  git -C "$PROJECT_PATH" show-ref --verify --quiet refs/heads/fix/sentry-shop-4f2
+}
+
+@test "phase-a retry leaves the earlier attempt alone when the open-PR lookup fails" {
+  export LINT_CMD=false
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 2 ]
+  : >"$FAKE_GH_STDOUT"
+  export LINT_CMD=true FAKE_GH_EXIT=1
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not list open PRs"* ]]
+  [ -d "$STATE_ROOT/sentry-shop-4f2/wt" ]
+}
+
+@test "phase-a asks for its own branch when the open-PR list is full" {
+  export GH_OPEN_PRS_LIMIT=1 FAKE_GH_MAP="$TEST_TMP/gh.map"
+  cat >"$FAKE_GH_MAP" <<EOF
+headRefName|$FIX/gh_open_prs_77.json|0
+--head fix/sentry-shop-4f2 |$FIX/gh_pr_count_1.txt|0
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"an open PR for fix/sentry-shop-4f2 already exists"* ]]
+}
+
+@test "phase-a judges the covering run by its status after investigate" {
+  seed_open_pr_run awaiting_review
+  # the covering run escalates in review while this incident is being investigated
+  cat >"$TEST_TMP/escalate_9z9.sh" <<EOF
+jq '.status = "escalated"' "$STATE_ROOT/sentry-shop-9z9/run.json" >"$TEST_TMP/rr.tmp" && mv "$TEST_TMP/rr.tmp" "$STATE_ROOT/sentry-shop-9z9/run.json"
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_duplicate.json|$TEST_TMP/escalate_9z9.sh
+Apply the fix described|$FIX/envelope_resolve_ok.json|$TEST_TMP/edit.sh
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"(run status: escalated)"*"opening a fix instead of linking"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+}
+
+@test "phase-a retry never touches a branch that holds commits" {
+  export LINT_CMD=false
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 2 ]
+  git -C "$STATE_ROOT/sentry-shop-4f2/wt" add -A
+  git -C "$STATE_ROOT/sentry-shop-4f2/wt" -c user.name=t -c user.email=t@example.com commit -q -m "by hand"
+  tip="$(git -C "$PROJECT_PATH" rev-parse refs/heads/fix/sentry-shop-4f2)"
+  export LINT_CMD=true
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"holds commits or a PR — not retrying sentry-shop-4f2"* ]]
+  [ "$(git -C "$PROJECT_PATH" rev-parse refs/heads/fix/sentry-shop-4f2)" = "$tip" ]
+  [ -d "$STATE_ROOT/sentry-shop-4f2/wt" ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "escalated" ]
 }
 
 @test "phase-a VERIFY_CMD failure triggers exactly one corrective pass" {

@@ -372,28 +372,30 @@ rr_add_cost() { # <usd> — accumulate one judgment call's cost (SPEC §7)
   rr__update --argjson c "$1" ".budget.usd_spent += \$c | .budget.calls += 1"
 }
 
-# rr_open_pr_runs <exclude-key> → JSON array of the other runs whose fixsmith
-# PR is still open: [{key, pr_title, root_cause, files, pr}]. Investigate gets
-# this list so it can recognise an incident whose root cause an open PR already
-# fixes (§5 step 4a) — separate Sentry issues often share one bug. Read-only:
-# one `gh pr list` per candidate, so a PR a human closed drops out. Escalated
-# runs count too: a review-loop escalation leaves its PR open.
+# rr_open_pr_runs <exclude-key> <open-prs-json> → JSON array of the other runs
+# whose fixsmith PR is still open: [{key, status, pr_title, root_cause, files,
+# pr}]. Investigate gets this list so it can recognise an incident whose root
+# cause an open PR already fixes (§5 step 4a) — separate Sentry issues often
+# share one bug. <open-prs-json> is gh_open_prs' output, fetched once by the
+# caller: a run counts only while its PR number is on that list, so a PR a
+# human closed drops out, and no lookup happens here (one per past run grew
+# without bound, and a failed one silently read as "not open" — SPEC §12).
+# Escalated runs count too: a review-loop escalation leaves its PR open.
 rr_open_pr_runs() {
-  [ $# -eq 1 ] || die "usage: rr_open_pr_runs <exclude-key>"
-  local state_root f key out="[]" entry
+  [ $# -eq 2 ] || die "usage: rr_open_pr_runs <exclude-key> <open-prs-json>"
+  local state_root f out="[]" entry
   state_root="${STATE_ROOT:-$(fixsmith_root)/state}"
   for f in "$state_root"/*/run.json; do
     [ -f "$f" ] || continue
-    entry="$(jq -c --arg ex "$1" '
+    entry="$(jq -c --arg ex "$1" --argjson open "$2" '
       select(.incident.key != $ex)
       | select(.status | IN("awaiting_review", "resolving", "reporting", "done", "suggested", "escalated"))
       | select((.pr.number // 0) != 0)
-      | {key: .incident.key, pr_title: (.verdict.pr_title // ""),
+      | select(.pr.number as $n | any($open[]; .number == $n))
+      | {key: .incident.key, status, pr_title: (.verdict.pr_title // ""),
          root_cause: (.verdict.root_cause // ""), files: (.verdict.files // []), pr: .pr}' "$f")" ||
       continue
     [ -n "$entry" ] || continue
-    key="$(printf '%s' "$entry" | jq -r '.key')"
-    [ "$(gh_pr_list_open "${BRANCH_PREFIX:-}${key}" 2>/dev/null || echo 0)" != "0" ] || continue
     out="$(jq -cn --argjson a "$out" --argjson e "$entry" '$a + [$e]')"
   done
   printf '%s' "$out"
@@ -460,16 +462,15 @@ wt_ensure() {
 # with unique commits is never deleted.
 wt_cleanup() {
   [ $# -eq 2 ] || die "usage: wt_cleanup <key> <branch>"
-  local wt tip base
+  local wt
   wt="$(wt_path "$1")"
   if [ -d "$wt" ]; then
     git -C "$PROJECT_PATH" worktree remove --force "$wt" >/dev/null 2>&1 ||
       log "WARN: could not remove worktree $wt"
   fi
   if git -C "$PROJECT_PATH" show-ref --verify --quiet "refs/heads/$2"; then
-    tip="$(git -C "$PROJECT_PATH" rev-parse "refs/heads/$2")"
-    base="$(git -C "$PROJECT_PATH" rev-parse "origin/$BASE_BRANCH")"
-    if [ "$tip" = "$base" ]; then
+    # No commits beyond the base — which may have advanced since the branch was cut.
+    if git -C "$PROJECT_PATH" merge-base --is-ancestor "refs/heads/$2" "origin/$BASE_BRANCH"; then
       git -C "$PROJECT_PATH" branch -D "$2" >/dev/null 2>&1 ||
         log "WARN: could not delete branch $2"
     else
@@ -487,6 +488,27 @@ gh_repo() { # → org/repo for -R; validated up front by require_env in phase-a
 gh_pr_list_open() { # <head-branch> → count of open PRs (read-only, DRY_RUN-safe)
   [ $# -eq 1 ] || die "usage: gh_pr_list_open <head-branch>"
   gh pr list -R "$(gh_repo)" --head "$1" --state open --json number --jq 'length'
+}
+
+# gh_open_prs → JSON array [{number, headRefName}] of the repo's open PRs
+# (read-only, DRY_RUN-safe). Exits non-zero when the lookup fails or returns
+# anything but a list, so a caller never mistakes "GitHub did not answer" for
+# an answer. Capped at gh_open_prs_limit (1000) open PRs; a caller that gets a
+# full list must not read absence from it as "no PR" (phase A step 1 falls back
+# to a per-branch lookup).
+gh_open_prs_limit() { printf '%s' "${GH_OPEN_PRS_LIMIT:-1000}"; }
+
+gh_open_prs() {
+  local out
+  out="$(gh pr list -R "$(gh_repo)" --state open --json number,headRefName --limit "$(gh_open_prs_limit)")" || return 1
+  printf '%s' "$out" | jq -ce 'if type == "array" then . else error("not a list") end' 2>/dev/null
+}
+
+# gh_pr_state <pr-number> → OPEN | CLOSED | MERGED, or an empty line when the
+# lookup fails (read-only). Callers treat empty as "unknown", never as closed.
+gh_pr_state() {
+  [ $# -eq 1 ] || die "usage: gh_pr_state <pr-number>"
+  gh pr view --json state "$1" -R "$(gh_repo)" 2>/dev/null | jq -r '.state // ""' 2>/dev/null || true
 }
 
 gh_pr_create() { # <base> <head> <title> <body> → PR URL on stdout ("" in DRY_RUN)

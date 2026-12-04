@@ -20,7 +20,8 @@ judgment step. The session must not make those decisions or touch git.
    handled.
 4. Keep `SCAN_MAX_PER_SWEEP` at 1–2: each new incident costs two or more model
    calls of up to `CALL_TIMEOUT` each, and the tick should finish well before
-   the next one starts. (An overlapping tick is still safe — the per-incident
+   the next one starts. The cap counts only incidents a pass works on, so
+   handled ones never block newer ones. (An overlapping tick is still safe — the per-incident
    lock skips keys that are being worked on.)
 
 ## The scheduled task

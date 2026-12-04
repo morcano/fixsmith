@@ -8,6 +8,26 @@ All notable changes to fixsmith are documented here. The format follows
 
 ### Fixed
 
+- **A small `SCAN_MAX_PER_SWEEP` starved the queue.** The cap limited the
+  list, so already-handled incidents at its head hid everything behind them.
+  It now limits the incidents a sweep works on; the list size is
+  `SCAN_LIST_LIMIT` (100).
+- **Escalated runs that could not be retried.** A run that escalated after the
+  fix step (failed checks, no-op fix) left an empty branch that blocked every
+  retry. A retry now clears it and keeps the rejected diff as
+  `logs/previous-attempt.patch`. Branches with commits are never touched.
+- **A failed GitHub lookup looked like success.** When `gh` could not list
+  open PRs, phase A logged "an open PR already exists" and exited 0. It now
+  fails before writing any state.
+- **Duplicates were permanent and skipped the gate.** A linked incident is
+  investigated again when its covering PR is closed unmerged, and is no longer
+  re-investigated (and re-commented) every sweep under
+  `SCAN_RETRY_ESCALATED=1`. A link needs confidence ≥ `SUGGEST_THRESHOLD`, and
+  an incident that passes the auto-fix bar gets its own fix instead of being
+  parked behind a suggestion or an escalated run's PR.
+- **Open-PR list:** one GitHub read per incident instead of one per past run,
+  and a failed read is no longer taken as "not open".
+
 - **Duplicate PRs for one bug.** Separate incidents with the same root cause
   (e.g. several Sentry groups in one triage item) each got their own PR.
   Investigate now sees fixsmith's open PRs; an incident whose defect one of

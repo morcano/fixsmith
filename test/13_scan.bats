@@ -16,7 +16,7 @@ setup() {
   export FAKE_CURL_MAP="$TEST_TMP/curl.map"
   export FAKE_CLAUDE_MAP="$TEST_TMP/claude.map"
   export FAKE_GH_STDOUT="$TEST_TMP/gh.stdout"
-  printf '0' >"$FAKE_GH_STDOUT"
+  printf '[]' >"$FAKE_GH_STDOUT"
 
   # list endpoint + full fixtures for SHOP-4F2 (SHOP-9AA has none on purpose)
   cat >"$FAKE_CURL_MAP" <<EOF
@@ -51,8 +51,8 @@ EOF
   [ "$status" -eq 0 ]
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ "$(rr_get '.status')" = "awaiting_review" ]
-  [[ "$output" == *"run.json for sentry-shop-9aa has status 'awaiting_review' — nothing to do"* ]]
-  [[ "$output" == *"sweep complete — ok: 2, escalated: 0, failed: 0"* ]]
+  [[ "$output" != *"processing SHOP-9AA"* ]] # no phase-a child for a handled run
+  [[ "$output" == *"sweep complete — ok: 1, escalated: 0, failed: 0"*"already handled: 1"* ]]
   [[ "$output" == *"pending review → ./bin/pipeline.sh phase-b SHOP-4F2"* ]]
   [[ "$output" == *"pending review → ./bin/pipeline.sh phase-b SHOP-9AA"* ]]
 }
@@ -61,13 +61,34 @@ EOF
   export SCAN_MAX_PER_SWEEP=1
   run "$PIPELINE" scan
   [ "$status" -eq 0 ]
-  grep -Fq 'limit=1' "$TEST_TMP/curl.log"
+  grep -Fq 'limit=100' "$TEST_TMP/curl.log" # the cap bounds work, not the list
   [ -f "$STATE_ROOT/sentry-shop-4f2/run.json" ]
   [ ! -e "$STATE_ROOT/sentry-shop-9aa" ]
-  # a full batch means truncation — it must not be reported as a match total
-  [[ "$output" == *"taking the first 1 issue(s)"* ]]
-  [[ "$output" == *"SCAN_MAX_PER_SWEEP=1 reached, more may match"* ]]
-  [[ "$output" != *"1 issue(s) matched"* ]]
+  [[ "$output" == *"SCAN_MAX_PER_SWEEP=1 reached — 1 more issue(s) wait for the next sweep"* ]]
+}
+
+@test "scan cap counts only incidents it works on: handled ones never starve the queue" {
+  export SCAN_MAX_PER_SWEEP=1
+  # the handled incident heads the list; the new one sits behind it
+  printf '[{"shortId":"SHOP-9AA"},{"shortId":"SHOP-4F2"}]' >"$TEST_TMP/list.json"
+  sed -i.bak "s#^/projects/acme/shop/issues/|.*#/projects/acme/shop/issues/|$TEST_TMP/list.json|0#" "$FAKE_CURL_MAP"
+  seed_handled_9aa
+  run "$PIPELINE" scan
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+  [[ "$output" == *"sweep complete — ok: 1,"*"already handled: 1"* ]]
+  [[ "$output" != *"wait for the next sweep"* ]]
+}
+
+@test "scan reports a truncated list when SCAN_LIST_LIMIT is reached" {
+  export SCAN_MAX_PER_SWEEP=1 SCAN_LIST_LIMIT=2
+  seed_handled_9aa
+  run "$PIPELINE" scan
+  [ "$status" -eq 0 ]
+  grep -Fq 'limit=2' "$TEST_TMP/curl.log"
+  [[ "$output" == *"listed the first 2 issue(s)"*"SCAN_LIST_LIMIT=2 reached, more may match"* ]]
+  [[ "$output" != *"2 issue(s) matched"* ]]
 }
 
 @test "scan reports a true total only when the cap is not reached" {
@@ -76,7 +97,7 @@ EOF
   run "$PIPELINE" scan
   [ "$status" -eq 0 ]
   [[ "$output" == *"2 issue(s) matched"* ]]
-  [[ "$output" == *"not reached — this is the full set"* ]]
+  [[ "$output" == *"(this is the full set)"* ]]
   [[ "$output" != *"more may match"* ]]
 }
 
@@ -97,7 +118,7 @@ EOF
   [ "$status" -eq 0 ]
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ "$(rr_get '.status')" = "escalated" ]
-  [[ "$output" == *"sweep complete — ok: 1, escalated: 1, failed: 0"* ]]
+  [[ "$output" == *"sweep complete — ok: 0, escalated: 1, failed: 0"* ]]
 }
 
 @test "scan continues past a hard failure but exits 1" {
@@ -209,7 +230,7 @@ EOF2
   rr_init sentry-shop-4f2 "$STATE_ROOT/sentry-shop-4f2/incident.json"
   rr_set '.status' 'escalated'
   rr_set '.escalation' '{"reason": "phase A gate failed: risk flags: payments", "at": "2999-01-01T00:00:00Z"}'
-  run "$PIPELINE" scan --source slack
+  SCAN_MAX_PER_SWEEP=0 run "$PIPELINE" scan --source slack
   [ "$status" -eq 0 ]
   [[ "$output" == *"already escalated (phase A gate failed"* ]]
   [[ "$output" == *"skipped (escalated earlier): 1"* ]]
@@ -239,7 +260,7 @@ reply_setup() {
 
 @test "triage-thread reply announces a skipped incident once, in the post's thread" {
   reply_setup
-  export DRY_RUN=0 SCAN_MAX_PER_SWEEP=1
+  export DRY_RUN=0 SCAN_MAX_PER_SWEEP=0 # only the seeded run matters here
   seed_run sentry-shop-4f2 escalated \
     '.escalation = {reason: "phase A gate failed: risk flags: payments", at: "2999-01-01T00:00:00Z"} | .incident.external_id = "SHOP-4F2" | .incident.url = "https://acme.sentry.io/issues/SHOP-4F2"'
   run "$PIPELINE" scan --source slack
@@ -291,7 +312,7 @@ reply_setup() {
 @test "triage-thread reply is off by default and only logged under DRY_RUN" {
   slack_setup
   printf 'chat.postMessage|%s|0\n' "$FIX/slack_post_ok.json" >>"$FAKE_CURL_MAP"
-  export SCAN_MAX_PER_SWEEP=1
+  export SCAN_MAX_PER_SWEEP=0 # only the seeded run matters here
   seed_run sentry-shop-4f2 escalated '.escalation = {reason: "gate failed", at: "2999-01-01T00:00:00Z"}'
   run "$PIPELINE" scan --source slack
   [ "$status" -eq 0 ]
@@ -307,7 +328,7 @@ reply_setup() {
 
 @test "a failed triage-thread reply warns without failing the sweep" {
   reply_setup
-  export DRY_RUN=0 SCAN_MAX_PER_SWEEP=1
+  export DRY_RUN=0 SCAN_MAX_PER_SWEEP=0 # only the seeded run matters here
   cat >"$FAKE_CURL_MAP" <<EOF2
 conversations.history|$FIX/slack_history.json|0
 chat.postMessage|$FIX/slack_error.json|0
@@ -318,4 +339,51 @@ EOF2
   [[ "$output" == *"posting the summary to the triage thread failed"* ]]
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ "$(rr_get '.notify.slack // ""')" = "" ]
+}
+
+# --- duplicates follow the PR that covers them --------------------------------
+
+seed_duplicate_4f2() { # SHOP-4F2 was linked to PR #77 of sentry-shop-9z9
+  seed_run sentry-shop-4f2 duplicate \
+    '.incident.external_id = "SHOP-4F2" | .duplicate_of = {key: "sentry-shop-9z9", pr: {number: 77, url: "https://github.com/acme/shop/pull/77"}}'
+  export FAKE_GH_MAP="$TEST_TMP/gh.map" SCAN_MAX_PER_SWEEP=1
+  printf '[{"shortId":"SHOP-4F2"}]' >"$TEST_TMP/list.json"
+  sed -i.bak "s#^/projects/acme/shop/issues/|.*#/projects/acme/shop/issues/|$TEST_TMP/list.json|0#" "$FAKE_CURL_MAP"
+}
+
+@test "scan leaves a duplicate linked while its covering PR is open, even with SCAN_RETRY_ESCALATED=1" {
+  seed_duplicate_4f2
+  printf '{"state":"OPEN"}' >"$TEST_TMP/open.json"
+  printf '%s\n' "--json state 77|$TEST_TMP/open.json|0" "headRefName|$FIX/gh_open_prs_none.json|0" >"$FAKE_GH_MAP"
+  SCAN_RETRY_ESCALATED=1 run "$PIPELINE" scan
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"already duplicate (sentry-shop-9z9, PR #77 OPEN) — skipping"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "duplicate" ]
+  [ "$(rr_get '.budget.calls')" = "0" ] # no model call, no second comment on the PR
+}
+
+@test "scan investigates a duplicate again once its covering PR was closed unmerged" {
+  seed_duplicate_4f2
+  printf '%s\n' "--json state 77|$FIX/gh_pr_view_closed.json|0" "headRefName|$FIX/gh_open_prs_none.json|0" >"$FAKE_GH_MAP"
+  run "$PIPELINE" scan
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"closed without merging — investigating it again"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+  [ "$(rr_get '.duplicate_of')" = "null" ]
+}
+
+@test "scan keeps a duplicate linked when its covering PR merged or cannot be read" {
+  seed_duplicate_4f2
+  printf '%s\n' "--json state 77|$FIX/gh_pr_view_merged.json|0" >"$FAKE_GH_MAP"
+  run "$PIPELINE" scan
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PR #77 MERGED) — skipping"* ]]
+  printf '%s\n' "--json state 77||1" >"$FAKE_GH_MAP"
+  run "$PIPELINE" scan
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"WARN: scan: could not read the state of PR #77"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "duplicate" ]
 }
