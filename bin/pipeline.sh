@@ -224,9 +224,14 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
     dup_entry="$(printf '%s' "$open_runs" | jq -c --arg k "$dup" 'map(select(.key == $k)) | first // empty')"
     # The list was read before the (minutes-long) investigate call: re-check that
     # the covering PR is still open right before relying on it.
-    if [ -n "$dup_entry" ] && [ "$(gh_pr_list_open "${BRANCH_PREFIX}${dup}")" = "0" ]; then
-      log "WARN: phase-a: $dup's PR closed during investigation — handling $key on its own"
-      dup_entry=""
+    # A failed lookup counts as not open: never link to a PR we can't confirm.
+    if [ -n "$dup_entry" ]; then
+      local open_count
+      open_count="$(gh_pr_list_open "${BRANCH_PREFIX}${dup}")" || open_count=0
+      if [ "${open_count:-0}" = "0" ]; then
+        log "WARN: phase-a: $dup's PR is closed or could not be confirmed open — handling $key on its own"
+        dup_entry=""
+      fi
     fi
     if [ -z "$dup_entry" ]; then
       log "WARN: phase-a: verdict names duplicate_of '$dup', which has no open fixsmith PR — ignoring it"

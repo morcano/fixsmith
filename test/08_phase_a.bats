@@ -275,7 +275,27 @@ Apply the fix described|$FIX/envelope_resolve_ok.json|$TEST_TMP/edit.sh
 EOF
   run "$PIPELINE" phase-a SHOP-4F2
   [ "$status" -eq 0 ]
-  [[ "$output" == *"PR closed during investigation"* ]]
+  [[ "$output" == *"PR is closed or could not be confirmed open"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+  [ "$(rr_get '.duplicate_of')" = "null" ]
+}
+
+@test "phase-a handles the incident itself when the covering-PR re-check fails" {
+  seed_open_pr_run suggested
+  # open when listed; the re-check after investigate errors out (GitHub down)
+  cat >"$FAKE_GH_MAP" <<EOF
+once:--head fix/sentry-shop-9z9 |$FIX/gh_pr_count_1.txt|0
+--head fix/sentry-shop-9z9 ||1
+pr list|$FIX/gh_pr_count_0.txt|0
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_duplicate.json
+Apply the fix described|$FIX/envelope_resolve_ok.json|$TEST_TMP/edit.sh
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"could not be confirmed open"* ]]
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ "$(rr_get '.status')" = "awaiting_review" ]
   [ "$(rr_get '.duplicate_of')" = "null" ]
