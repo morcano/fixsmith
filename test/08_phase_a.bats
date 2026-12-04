@@ -343,7 +343,8 @@ EOF
   [ "$(rr_get '.duplicate_of')" = "null" ]
   # both PRs point at each other
   [[ "$output" == *"DRY_RUN: gh pr create"*"Same root cause as: https://github.com/acme/shop/pull/77 (sentry-shop-9z9, run status: suggested)"* ]]
-  [[ "$output" == *"DRY_RUN: gh pr comment 77 --body"*"may supersede this one"* ]]
+  # %q quotes the body per locale (\-escaped spaces under UTF-8, $'…' under C)
+  [[ "$output" =~ DRY_RUN:\ gh\ pr\ comment\ 77\ --body.*may\\?\ supersede ]]
 }
 
 @test "phase-a still links a suggestion-tier incident to a matching suggestion PR" {
