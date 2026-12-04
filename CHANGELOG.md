@@ -20,6 +20,11 @@ All notable changes to fixsmith are documented here. The format follows
 
 ### Added
 
+- **`PR_REVIEWERS`**: request human reviewers (GitHub logins and/or
+  `org/team`) on every draft PR fixsmith opens, fix and suggestion tiers
+  alike. Each name is requested on its own, so a name GitHub refuses (the PR
+  author, no repo access) only logs a warning. Empty (the default) changes
+  nothing.
 - **`pipeline.sh tick`** — one scheduler pass: scan, `phase-b --no-wait` for
   runs in review, report for finished ones. Built for a Claude desktop
   scheduled task (prompt in `examples/scheduled-task.md`) or cron.

@@ -331,6 +331,9 @@ EOF
   if [ -n "$advisory" ] && [ -n "${REVIEW_LABEL-fixsmith:careful-review}" ]; then
     gh_pr_add_label "${pr_url:-$pr_number}" "${REVIEW_LABEL-fixsmith:careful-review}"
   fi
+  if [ -n "${PR_REVIEWERS:-}" ]; then
+    gh_pr_request_reviewers "$pr_number" "$PR_REVIEWERS"
+  fi
   if [ "$tier" = "suggest" ]; then
     rr_set '.status' 'suggested'
   else

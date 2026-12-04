@@ -478,6 +478,48 @@ gh_pr_add_label() {
     log "WARN: could not add label '$2' to PR $1"
 }
 
+# gh_pr_request_reviewers <pr-number> <list> — best-effort review requests
+# (SPEC §5 step 10). <list> holds GitHub logins and/or `org/team` slugs,
+# separated by commas or whitespace; a leading `@` is ignored. Each reviewer is
+# requested on its own (REST requested_reviewers), because GitHub rejects the
+# whole request when any one name fails — e.g. the PR author, who cannot review
+# their own PR, or a user without access to the repo. A failure only warns.
+gh_pr_request_reviewers() {
+  [ $# -eq 2 ] || die "usage: gh_pr_request_reviewers <pr-number> <list>"
+  local pr="$1" r org slug field value
+  local -a names
+  if ! [[ "$pr" =~ ^[0-9]+$ ]] || { [ "$pr" = "0" ] && [ "${DRY_RUN:-0}" != "1" ]; }; then
+    log "WARN: no PR number, skipping reviewer requests"
+    return 0
+  fi
+  read -r -a names <<<"${2//,/ }"
+  for r in ${names[@]+"${names[@]}"}; do
+    r="${r#@}"
+    [ -n "$r" ] || continue
+    if [[ "$r" =~ ^([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$ ]]; then
+      org="${BASH_REMATCH[1]}" slug="${BASH_REMATCH[2]}"
+      # Teams belong to the repo's org; the API takes the bare slug.
+      if [ "$(printf '%s' "$org" | tr '[:upper:]' '[:lower:]')" != \
+        "$(printf '%s' "${GITHUB_ORG:-}" | tr '[:upper:]' '[:lower:]')" ]; then
+        log "WARN: skipping reviewer team '$r': not in $GITHUB_ORG"
+        continue
+      fi
+      field='team_reviewers[]' value="$slug"
+    elif [[ "$r" =~ ^[A-Za-z0-9-]+$ ]]; then
+      field='reviewers[]' value="$r"
+    else
+      log "WARN: skipping malformed reviewer '$r' (want a login or org/team)"
+      continue
+    fi
+    if side_effect gh api -X POST "repos/$(gh_repo)/pulls/$pr/requested_reviewers" \
+      -f "$field=$value" >/dev/null; then
+      [ "${DRY_RUN:-0}" = "1" ] || log "requested review from $r on PR #$pr"
+    else
+      log "WARN: could not request review from '$r' on PR #$pr (the PR author, or no repo access?)"
+    fi
+  done
+}
+
 gh_pr_comment() { # <pr-number-or-url> <body>
   [ $# -eq 2 ] || die "usage: gh_pr_comment <pr-number-or-url> <body>"
   side_effect gh pr comment "$1" --body "$2" -R "$(gh_repo)"

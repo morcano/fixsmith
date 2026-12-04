@@ -208,6 +208,12 @@ the state dir, the branch suffix, the ticket tag, and the PR marker.
 10. **Request review**: post `@coderabbitai review` as a PR comment — CodeRabbit skips
     auto-review for bot-authored PRs ("Bot user detected"), so the trigger is explicit
     and unconditional. Status → `awaiting_review`.
+    In both the fix and suggest tiers, when `PR_REVIEWERS` is set, bash then requests
+    a human review from each listed GitHub login or `org/team` (one REST
+    `requested_reviewers` call per name, so one bad name cannot sink the rest). A
+    failed request (the PR author, no repo access, a team outside `GITHUB_ORG`) only
+    warns. Empty = no requests; a target repo's `CODEOWNERS` is the alternative, but
+    GitHub requests code owners only once a draft is marked ready for review.
 
 ### Phase B (resumable, bounded loop)
 
@@ -429,6 +435,7 @@ CONF_THRESHOLD=0.8  MAX_ROUNDS=3
 HARD_BLOCK_FLAGS="payments migration secrets"   # rest of the §6.1 flags are advisory
 SUGGEST_MODE=pr  SUGGEST_THRESHOLD=0.4          # suggestion tier (off = strict gate)
 REVIEW_LABEL=fixsmith:careful-review  SUGGEST_LABEL=fixsmith:suggestion   # empty = no label
+PR_REVIEWERS=               # logins and/or org/team, comma-separated; empty = none
 SCAN_SOURCE=sentry  SCAN_QUERY="is:unresolved"  SCAN_MAX_PER_SWEEP=5   # scan (v1.1)
 SCAN_RETRY_ESCALATED=0
 SLACK_BOT_TOKEN= SLACK_TRIAGE_CHANNEL= SLACK_TRIAGE_LOOKBACK_HOURS=24   # optional
