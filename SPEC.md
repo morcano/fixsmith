@@ -208,9 +208,10 @@ the state dir, the branch suffix, the ticket tag, and the PR marker.
 10. **Request review**: post `@coderabbitai review` as a PR comment — CodeRabbit skips
     auto-review for bot-authored PRs ("Bot user detected"), so the trigger is explicit
     and unconditional. Status → `awaiting_review`.
-    In both the fix and suggest tiers, when `PR_REVIEWERS` is set, bash then requests
-    a human review from each listed GitHub login or `org/team` (one REST
-    `requested_reviewers` call per name, so one bad name cannot sink the rest). A
+    In both the fix and suggest tiers, when `PR_REVIEWERS` is set, bash then (last,
+    after the CodeRabbit trigger) requests a human review from each listed GitHub
+    login or `org/team` (one REST `requested_reviewers` call per name, so one bad
+    name cannot sink the rest; commas, spaces and line breaks all separate names). A
     failed request (the PR author, no repo access, a team outside `GITHUB_ORG`) only
     warns. Empty = no requests; a target repo's `CODEOWNERS` is the alternative, but
     GitHub requests code owners only once a draft is marked ready for review.

@@ -492,7 +492,8 @@ gh_pr_request_reviewers() {
     log "WARN: no PR number, skipping reviewer requests"
     return 0
   fi
-  read -r -a names <<<"${2//,/ }"
+  local list="${2//[,$'\n'$'\r'$'\t']/ }" # commas and line breaks → spaces
+  read -r -a names <<<"$list"
   for r in ${names[@]+"${names[@]}"}; do
     r="${r#@}"
     [ -n "$r" ] || continue

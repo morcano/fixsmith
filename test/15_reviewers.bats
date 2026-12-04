@@ -55,3 +55,11 @@ teardown() { fixsmith_test_teardown; }
   [[ "$output" == *"DRY_RUN: gh api -X POST repos/acme/shop/pulls/0/requested_reviewers -f reviewers\[\]=alice"* ]]
   [ ! -s "$FAKE_GH_LOG" ]
 }
+
+@test "reviewers: names on several lines are all requested" {
+  printf 'requested_reviewers||0\n' >"$FAKE_GH_MAP"
+  run gh_pr_request_reviewers 42 $'alice\nbob,\r\n\tcarol'
+  [ "$status" -eq 0 ]
+  [ "$(grep -c requested_reviewers "$FAKE_GH_LOG")" -eq 3 ]
+  grep -Fq 'reviewers[]=carol' "$FAKE_GH_LOG"
+}

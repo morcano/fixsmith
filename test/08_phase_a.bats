@@ -178,6 +178,8 @@ EOF
   [ "$status" -eq 0 ]
   [[ "$output" == *"DRY_RUN: gh api -X POST repos/acme/shop/pulls/0/requested_reviewers -f reviewers\[\]=alice"* ]]
   [[ "$output" == *"team_reviewers\[\]=backend"* ]]
+  # after the CodeRabbit trigger, so a reviewer request can never hold it up
+  [[ "$output" == *"@coderabbitai"*"requested_reviewers"* ]]
 }
 
 @test "phase-a suggestion tier: draft PR with the patch, no review loop" {
