@@ -462,6 +462,7 @@ EOF
 
 @test "phase-a retries a run that escalated after the fix step (failed checks)" {
   export LINT_CMD=false
+  printf 'printf "\\000\\001bin" >blob.bin\n' >>"$TEST_TMP/edit.sh" # a binary change too
   run "$PIPELINE" phase-a SHOP-4F2
   [ "$status" -eq 2 ]
   export LINT_CMD=true
@@ -473,6 +474,7 @@ EOF
   [ "$(rr_get '.escalation')" = "null" ]
   # the rejected diff is kept for whoever wants to see why it failed
   grep -Fq 'null guard added' "$STATE_ROOT/sentry-shop-4f2/logs/previous-attempt.patch"
+  grep -Fq 'GIT binary patch' "$STATE_ROOT/sentry-shop-4f2/logs/previous-attempt.patch"
   [ "$(git -C "$STATE_ROOT/sentry-shop-4f2/wt" rev-list --count main..HEAD)" = "1" ]
 }
 

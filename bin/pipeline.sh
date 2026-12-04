@@ -203,7 +203,7 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
     old_wt="$(wt_path "$key")"
     if [ -d "$old_wt" ] && [ -n "$(git -C "$old_wt" status --porcelain)" ]; then
       mkdir -p "$STATE_DIR/logs"
-      (cd "$old_wt" && git add -A && git diff --cached) >"$STATE_DIR/logs/previous-attempt.patch" ||
+      (cd "$old_wt" && git add -A && git diff --cached --binary --no-textconv --no-ext-diff) >"$STATE_DIR/logs/previous-attempt.patch" ||
         die "phase-a: could not save the earlier attempt's diff from $old_wt — leaving its worktree and branch in place, not retrying $key"
     fi
     log "phase-a: clearing the earlier attempt's worktree and its still-empty branch $branch"
@@ -285,6 +285,9 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
       log "WARN: phase-a: verdict names duplicate_of '$dup', which has no open fixsmith PR — ignoring it"
     elif ! printf '%s' "$verdict" | jq -e --argjson s "${SUGGEST_THRESHOLD:-0.4}" '.confidence >= $s' >/dev/null; then
       log "WARN: phase-a: verdict names duplicate_of '$dup' at confidence $(printf '%s' "$verdict" | jq -r '.confidence'), below SUGGEST_THRESHOLD — too unsure to link, handling $key on its own"
+      dup_entry=""
+    elif [ -z "$dup_status" ]; then
+      log "WARN: phase-a: cannot read the run record of '$dup' — not linking to it, handling $key on its own"
       dup_entry=""
     elif [ "$tier" = "fix" ] && { [ "$dup_status" = "suggested" ] || [ "$dup_status" = "escalated" ]; }; then
       log "phase-a: $key passes the auto-fix bar and $dup's PR is not a reviewed fix (run status: $dup_status) — opening a fix instead of linking to it"
