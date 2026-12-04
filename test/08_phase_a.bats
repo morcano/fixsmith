@@ -476,6 +476,78 @@ EOF
   [ "$(git -C "$STATE_ROOT/sentry-shop-4f2/wt" rev-list --count main..HEAD)" = "1" ]
 }
 
+@test "phase-a retries an empty leftover branch even after the base moved on" {
+  export LINT_CMD=false
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 2 ]
+  old_tip="$(git -C "$PROJECT_PATH" rev-parse refs/heads/fix/sentry-shop-4f2)"
+  # origin/main advances; the leftover branch still has nothing of its own
+  git -C "$PROJECT_PATH" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m "upstream moved"
+  git -C "$PROJECT_PATH" update-ref refs/remotes/origin/main HEAD
+  export LINT_CMD=true
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"clearing the earlier attempt's worktree"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+  [ "$(git -C "$PROJECT_PATH" rev-parse refs/heads/fix/sentry-shop-4f2)" != "$old_tip" ]
+}
+
+@test "phase-a retry keeps the earlier attempt when its diff cannot be saved" {
+  export LINT_CMD=false
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 2 ]
+  # make the patch path unwritable: a directory sits where the file should go
+  mkdir -p "$STATE_ROOT/sentry-shop-4f2/logs/previous-attempt.patch"
+  export LINT_CMD=true
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not save the earlier attempt's diff"* ]]
+  [ -d "$STATE_ROOT/sentry-shop-4f2/wt" ]
+  grep -Fq 'null guard added' "$STATE_ROOT/sentry-shop-4f2/wt/app.txt"
+  git -C "$PROJECT_PATH" show-ref --verify --quiet refs/heads/fix/sentry-shop-4f2
+}
+
+@test "phase-a retry leaves the earlier attempt alone when the open-PR lookup fails" {
+  export LINT_CMD=false
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 2 ]
+  : >"$FAKE_GH_STDOUT"
+  export LINT_CMD=true FAKE_GH_EXIT=1
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"could not list open PRs"* ]]
+  [ -d "$STATE_ROOT/sentry-shop-4f2/wt" ]
+}
+
+@test "phase-a asks for its own branch when the open-PR list is full" {
+  export GH_OPEN_PRS_LIMIT=1 FAKE_GH_MAP="$TEST_TMP/gh.map"
+  cat >"$FAKE_GH_MAP" <<EOF
+headRefName|$FIX/gh_open_prs_77.json|0
+--head fix/sentry-shop-4f2 |$FIX/gh_pr_count_1.txt|0
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"an open PR for fix/sentry-shop-4f2 already exists"* ]]
+}
+
+@test "phase-a judges the covering run by its status after investigate" {
+  seed_open_pr_run awaiting_review
+  # the covering run escalates in review while this incident is being investigated
+  cat >"$TEST_TMP/escalate_9z9.sh" <<EOF
+jq '.status = "escalated"' "$STATE_ROOT/sentry-shop-9z9/run.json" >"$TEST_TMP/rr.tmp" && mv "$TEST_TMP/rr.tmp" "$STATE_ROOT/sentry-shop-9z9/run.json"
+EOF
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_duplicate.json|$TEST_TMP/escalate_9z9.sh
+Apply the fix described|$FIX/envelope_resolve_ok.json|$TEST_TMP/edit.sh
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"(run status: escalated)"*"opening a fix instead of linking"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+}
+
 @test "phase-a retry never touches a branch that holds commits" {
   export LINT_CMD=false
   run "$PIPELINE" phase-a SHOP-4F2

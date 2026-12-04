@@ -462,16 +462,15 @@ wt_ensure() {
 # with unique commits is never deleted.
 wt_cleanup() {
   [ $# -eq 2 ] || die "usage: wt_cleanup <key> <branch>"
-  local wt tip base
+  local wt
   wt="$(wt_path "$1")"
   if [ -d "$wt" ]; then
     git -C "$PROJECT_PATH" worktree remove --force "$wt" >/dev/null 2>&1 ||
       log "WARN: could not remove worktree $wt"
   fi
   if git -C "$PROJECT_PATH" show-ref --verify --quiet "refs/heads/$2"; then
-    tip="$(git -C "$PROJECT_PATH" rev-parse "refs/heads/$2")"
-    base="$(git -C "$PROJECT_PATH" rev-parse "origin/$BASE_BRANCH")"
-    if [ "$tip" = "$base" ]; then
+    # No commits beyond the base — which may have advanced since the branch was cut.
+    if git -C "$PROJECT_PATH" merge-base --is-ancestor "refs/heads/$2" "origin/$BASE_BRANCH"; then
       git -C "$PROJECT_PATH" branch -D "$2" >/dev/null 2>&1 ||
         log "WARN: could not delete branch $2"
     else
@@ -494,10 +493,14 @@ gh_pr_list_open() { # <head-branch> → count of open PRs (read-only, DRY_RUN-sa
 # gh_open_prs → JSON array [{number, headRefName}] of the repo's open PRs
 # (read-only, DRY_RUN-safe). Exits non-zero when the lookup fails or returns
 # anything but a list, so a caller never mistakes "GitHub did not answer" for
-# an answer. Capped at 1000 open PRs, gh's practical page budget.
+# an answer. Capped at gh_open_prs_limit (1000) open PRs; a caller that gets a
+# full list must not read absence from it as "no PR" (phase A step 1 falls back
+# to a per-branch lookup).
+gh_open_prs_limit() { printf '%s' "${GH_OPEN_PRS_LIMIT:-1000}"; }
+
 gh_open_prs() {
   local out
-  out="$(gh pr list -R "$(gh_repo)" --state open --json number,headRefName --limit 1000)" || return 1
+  out="$(gh pr list -R "$(gh_repo)" --state open --json number,headRefName --limit "$(gh_open_prs_limit)")" || return 1
   printf '%s' "$out" | jq -ce 'if type == "array" then . else error("not a list") end' 2>/dev/null
 }
 

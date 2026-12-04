@@ -164,39 +164,53 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   fi
   # A retried run whose earlier attempt stopped after the fix step (failed
   # checks, a no-op fix) left its worktree and a branch that never got a commit.
-  # Those are that attempt's scratch, not work: keep the rejected diff as a
-  # patch file, clear them, and start over. A branch that holds commits is never
-  # touched (SPEC §12).
-  if [ -n "$prev_status" ] && [ "$(rr_get '.pr.number')" = "0" ] &&
-    git -C "$PROJECT_PATH" show-ref --verify --quiet "refs/heads/$branch" &&
-    [ "$(git -C "$PROJECT_PATH" rev-parse "refs/heads/$branch")" = "$(git -C "$PROJECT_PATH" rev-parse "origin/$BASE_BRANCH")" ]; then
-    local old_wt
-    old_wt="$(wt_path "$key")"
-    if [ -d "$old_wt" ] && [ -n "$(git -C "$old_wt" status --porcelain 2>/dev/null)" ]; then
-      mkdir -p "$STATE_DIR/logs"
-      (cd "$old_wt" && git add -A && git diff --cached) >"$STATE_DIR/logs/previous-attempt.patch" 2>/dev/null ||
-        log "WARN: phase-a: could not save the earlier attempt's diff"
-    fi
-    log "phase-a: clearing the earlier attempt's worktree and its still-empty branch $branch"
-    wt_cleanup "$key" "$branch"
-  fi
+  # Those are that attempt's scratch, not work: once the gates below pass, the
+  # rejected diff is kept as a patch file and they are cleared. "No commit" means
+  # nothing beyond origin/$BASE_BRANCH, which may have moved on since. A branch
+  # that holds commits is never touched (SPEC §12).
+  local clearable=0
   if git -C "$PROJECT_PATH" show-ref --verify --quiet "refs/heads/$branch"; then
-    if [ -n "$prev_status" ]; then
+    if [ -n "$prev_status" ] && [ "$(rr_get '.pr.number')" = "0" ] &&
+      git -C "$PROJECT_PATH" merge-base --is-ancestor "refs/heads/$branch" "origin/$BASE_BRANCH"; then
+      clearable=1
+    elif [ -n "$prev_status" ]; then
       log "phase-a: branch $branch from the earlier attempt holds commits or a PR — not retrying $key; publish or remove that branch by hand first"
+      exit 0
     else
       log "phase-a: branch $branch already exists in $PROJECT_PATH — nothing to do"
+      exit 0
     fi
-    exit 0
   fi
   # One read of the repo's open PRs serves this check and the same-root-cause
   # list (step 4a). A failed read must stop here, before any state exists: read
   # as "a PR is open" it made an expired gh login look like a clean sweep.
-  local open_prs
+  local open_prs own_open
   open_prs="$(gh_open_prs)" ||
     die "phase-a: could not list open PRs in $(gh_repo) — is gh signed in and GitHub reachable? Not starting $key"
-  if printf '%s' "$open_prs" | jq -e --arg b "$branch" 'any(.[]; .headRefName == $b)' >/dev/null; then
+  own_open="$(printf '%s' "$open_prs" | jq --arg b "$branch" '[.[] | select(.headRefName == $b)] | length')"
+  if [ "$own_open" = "0" ] && [ "$(printf '%s' "$open_prs" | jq 'length')" -ge "$(gh_open_prs_limit)" ]; then
+    # The list is full, so absence from it proves nothing: ask for this branch.
+    own_open="$(gh_pr_list_open "$branch")" || own_open=""
+    [[ "$own_open" =~ ^[0-9]+$ ]] ||
+      die "phase-a: could not check for an open PR on $branch — not starting $key"
+  fi
+  if [ "$own_open" != "0" ]; then
     log "phase-a: an open PR for $branch already exists — nothing to do"
     exit 0
+  fi
+  if [ "$clearable" = "1" ]; then
+    local old_wt
+    old_wt="$(wt_path "$key")"
+    if [ -d "$old_wt" ] && [ -n "$(git -C "$old_wt" status --porcelain)" ]; then
+      mkdir -p "$STATE_DIR/logs"
+      (cd "$old_wt" && git add -A && git diff --cached) >"$STATE_DIR/logs/previous-attempt.patch" ||
+        die "phase-a: could not save the earlier attempt's diff from $old_wt — leaving its worktree and branch in place, not retrying $key"
+    fi
+    log "phase-a: clearing the earlier attempt's worktree and its still-empty branch $branch"
+    wt_cleanup "$key" "$branch"
+    if git -C "$PROJECT_PATH" show-ref --verify --quiet "refs/heads/$branch"; then
+      die "phase-a: could not clear branch $branch from the earlier attempt — not retrying $key"
+    fi
   fi
   # A retried run finds the ticket it created itself; only someone else's ticket
   # means the incident is already handled (ensure_ticket reuses ours).
@@ -263,7 +277,10 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   dup="$(printf '%s' "$verdict" | jq -r '.duplicate_of')"
   if [ -n "$dup" ]; then
     dup_entry="$(printf '%s' "$open_runs" | jq -c --arg k "$dup" 'map(select(.key == $k)) | first // empty')"
-    dup_status="$(printf '%s' "${dup_entry:-null}" | jq -r '.status // ""')"
+    # The list predates the (minutes-long) investigate call, and the covering run
+    # may have escalated since: judge it by its run record as it stands now.
+    dup_status=""
+    [ -z "$dup_entry" ] || dup_status="$(jq -r '.status // ""' "$(rr_path "$dup")" 2>/dev/null || printf '')"
     if [ -z "$dup_entry" ]; then
       log "WARN: phase-a: verdict names duplicate_of '$dup', which has no open fixsmith PR — ignoring it"
     elif ! printf '%s' "$verdict" | jq -e --argjson s "${SUGGEST_THRESHOLD:-0.4}" '.confidence >= $s' >/dev/null; then
