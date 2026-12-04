@@ -29,14 +29,14 @@ export LINT_CMD=true TEST_CMD=true
 export SENTRY_AUTH_TOKEN=demo-token SENTRY_ORG=acme
 export FAKE_CURL_MAP="$DEMO/curl.map" FAKE_CLAUDE_MAP="$DEMO/claude.map" FAKE_GH_MAP="$DEMO/gh.map"
 
-printf '0' >"$DEMO/zero.txt"
+printf '[]' >"$DEMO/none.json"
 cat >"$FAKE_CURL_MAP" <<EOF
 /shortids/SHOP-4F2/|$FIX/sentry_shortid.json|0
 /issues/1234501/events/latest/|$FIX/sentry_event_latest.json|0
 /issues/1234501/|$FIX/sentry_issue.json|0
 EOF
 cat >"$FAKE_GH_MAP" <<EOF
-pr list|$DEMO/zero.txt|0
+pr list|$DEMO/none.json|0
 pr view 42|$FIX/gh_pr_view_ready.json|0
 graphql|$FIX/gh_review_threads.json|0
 issues/42/comments|$FIX/gh_issue_comments.json|0

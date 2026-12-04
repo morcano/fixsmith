@@ -124,7 +124,9 @@ sentry-autopilot/
 ./bin/pipeline.sh report  <ref>   # render + deliver report
 ./bin/pipeline.sh status  <ref>   # print run.json summary
 ./bin/pipeline.sh scan            # v1.1: list matching Sentry issues
-                                  # (SCAN_QUERY, capped by SCAN_MAX_PER_SWEEP)
+                                  # (SCAN_QUERY; works on at most
+                                  # SCAN_MAX_PER_SWEEP of them, passing over
+                                  # incidents that need nothing — §12)
                                   # → phase-a each; prints pending phase-b refs
                                   # SCAN_SOURCE=slack: links in a triage post
 ./bin/pipeline.sh tick            # scheduler pass: scan → phase-b --no-wait
@@ -159,6 +161,13 @@ the state dir, the branch suffix, the ticket tag, and the PR marker.
 1. **Idempotency check**: if `state/<KEY>/run.json` exists with status ≠ `escalated`,
    or branch `${BRANCH_PREFIX}<KEY>` / an open PR / a ticket tagged `<KEY>` already
    exists → exit 0 with a log line. (Ticket lookup goes through the tracker adapter.)
+   The open-PR check is one read of the repo's open PRs (`gh_open_prs`), reused by
+   step 4; when that read fails phase A dies (exit 1) before any state exists — a
+   failed lookup is never read as "a PR is open". On a retry of an `escalated` run
+   with no PR recorded, a leftover branch that has no commits beyond
+   `origin/${BASE_BRANCH}` and its worktree are cleared first (the rejected diff
+   is kept as `logs/previous-attempt.patch`); a branch that holds commits still
+   stops the retry (§12).
    Because only `escalated` is re-enterable, every exit from the in-flight window
    below must land there: once step 1 passes and status becomes `phase_a`, phase A
    arms an EXIT trap that converts an abnormal exit (die/signal/kill) into a
@@ -172,15 +181,23 @@ the state dir, the branch suffix, the ticket tag, and the PR marker.
    origin/${BASE_BRANCH}`.
 4. **Investigate** (judgment): run `prompts/investigate.md` with cwd = worktree,
    read-only tools. Input: path to `incident.json` and to `open_prs.json`, the
-   other runs whose fixsmith PR is still open (`rr_open_pr_runs`: key, title, root
-   cause, files, PR). Output: verdict JSON → run.json.
+   other runs whose fixsmith PR is still open (`rr_open_pr_runs`, filtered against
+   step 1's open-PR list: key, status, title, root cause, files, PR). Output:
+   verdict JSON → run.json.
 4a. **Same root cause** (deterministic check of a judgment): when
    `verdict.duplicate_of` names a key from that open-PR list, record
    `run.json.duplicate_of = {key, pr}`, note the ticket, comment on that PR that it
    should also resolve this incident, clean up the worktree, set status
    `duplicate`, exit 0. A key not on the list is ignored with a warning.
-   `duplicate` is re-enterable like `escalated` (step 1, `scan` with
-   `SCAN_RETRY_ESCALATED=1`). The covering PR is re-checked as open right before
+   The link answers to the gate (step 5 is decided first): a verdict with
+   `confidence < SUGGEST_THRESHOLD` is not linked, and an incident in the **fix**
+   tier is not linked to a PR whose run is `suggested` or `escalated` — it
+   continues to its own fix, and the two PRs are cross-referenced (a "Same root
+   cause as" link in the new PR body, a comment on the older PR).
+   `duplicate` is re-enterable by an explicit `phase-a` (step 1). `scan` follows
+   the covering PR instead of `SCAN_RETRY_ESCALATED`: open or merged → still
+   linked, skipped; closed without merging → investigated again; state unreadable
+   → skipped with a warning. The covering PR is re-checked as open right before
    recording, since investigate takes minutes. On a retry of an `escalated` or
    `duplicate` run, step 1's tracker-tag check accepts the run's own recorded
    ticket instead of treating it as someone else's.
@@ -455,6 +472,7 @@ SUGGEST_MODE=pr  SUGGEST_THRESHOLD=0.4          # suggestion tier (off = strict 
 REVIEW_LABEL=fixsmith:careful-review  SUGGEST_LABEL=fixsmith:suggestion   # empty = no label
 PR_REVIEWERS=               # logins and/or org/team, comma-separated; empty = none
 SCAN_SOURCE=sentry  SCAN_QUERY="is:unresolved"  SCAN_MAX_PER_SWEEP=5   # scan (v1.1)
+SCAN_LIST_LIMIT=100         # refs listed per sweep; the cap above bounds the ones worked on
 SCAN_RETRY_ESCALATED=0
 SLACK_BOT_TOKEN= SLACK_TRIAGE_CHANNEL= SLACK_TRIAGE_LOOKBACK_HOURS=24   # optional
 SLACK_TRIAGE_MATCH= SLACK_TRIAGE_STOP_AT= SLACK_TRIAGE_REPLY=0
@@ -711,3 +729,26 @@ Append entries here instead of silently deviating from the spec. Format:
   the PR state first: a PR a human closed is recorded as an escalation and the
   loop stops; a merged one is marked `done`. That is the cleanup path for the
   existing duplicates: close them on GitHub, and the next tick stops their runs.
+- [2026-12-04] Audit of the gate/dedup/reviewer changes. (a) `SCAN_MAX_PER_SWEEP`
+  capped the *list*, so with the recommended cap of 1–2 the same already-handled
+  incidents headed every sweep and nothing behind them was reached. The cap now
+  bounds the incidents a sweep works on (phase-a children); the adapter lists up
+  to `SCAN_LIST_LIMIT` (100) and refs whose run record needs nothing are passed
+  over, counted as "already handled". (b) An escalation after the fix step
+  (failed lint/test/verify, a no-op fix) left the worktree and an empty branch,
+  and step 1's branch check then refused every retry while `reset` and the docs
+  said `escalated` was re-enterable. A retry now clears a commit-less leftover
+  branch and its worktree; a branch with commits is still never deleted, so a
+  run that crashed between commit and PR needs a human. (c) A failed
+  `gh pr list` in step 1 read as "an open PR exists" and exited 0, so an expired
+  gh login produced clean-looking sweeps that did nothing; it now dies before
+  any state is written. (d) `duplicate` was permanent: `scan` now follows the
+  covering PR (closed unmerged → investigate again) and no longer re-investigates
+  linked duplicates under `SCAN_RETRY_ESCALATED=1`, which re-commented on the PR
+  every sweep. A merged PR is taken as covering the incident; if the incident
+  recurs, an explicit `phase-a` retries it. (e) The duplicate link bypassed the
+  gate: it now needs `confidence >= SUGGEST_THRESHOLD`, and a fix-tier incident
+  is not parked behind a suggestion or an escalated run's PR. This can leave two
+  PRs for one cause on purpose — one vouched for, one not — cross-referenced.
+  (f) `rr_open_pr_runs` made one `gh pr list` per past run on every incident and
+  read a failed call as "not open"; it now filters against step 1's single read.

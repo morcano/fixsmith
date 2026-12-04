@@ -162,11 +162,39 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
     fi
     log "phase-a: previous run $prev_status — retrying $key"
   fi
+  # A retried run whose earlier attempt stopped after the fix step (failed
+  # checks, a no-op fix) left its worktree and a branch that never got a commit.
+  # Those are that attempt's scratch, not work: keep the rejected diff as a
+  # patch file, clear them, and start over. A branch that holds commits is never
+  # touched (SPEC §12).
+  if [ -n "$prev_status" ] && [ "$(rr_get '.pr.number')" = "0" ] &&
+    git -C "$PROJECT_PATH" show-ref --verify --quiet "refs/heads/$branch" &&
+    [ "$(git -C "$PROJECT_PATH" rev-parse "refs/heads/$branch")" = "$(git -C "$PROJECT_PATH" rev-parse "origin/$BASE_BRANCH")" ]; then
+    local old_wt
+    old_wt="$(wt_path "$key")"
+    if [ -d "$old_wt" ] && [ -n "$(git -C "$old_wt" status --porcelain 2>/dev/null)" ]; then
+      mkdir -p "$STATE_DIR/logs"
+      (cd "$old_wt" && git add -A && git diff --cached) >"$STATE_DIR/logs/previous-attempt.patch" 2>/dev/null ||
+        log "WARN: phase-a: could not save the earlier attempt's diff"
+    fi
+    log "phase-a: clearing the earlier attempt's worktree and its still-empty branch $branch"
+    wt_cleanup "$key" "$branch"
+  fi
   if git -C "$PROJECT_PATH" show-ref --verify --quiet "refs/heads/$branch"; then
-    log "phase-a: branch $branch already exists in $PROJECT_PATH — nothing to do"
+    if [ -n "$prev_status" ]; then
+      log "phase-a: branch $branch from the earlier attempt holds commits or a PR — not retrying $key; publish or remove that branch by hand first"
+    else
+      log "phase-a: branch $branch already exists in $PROJECT_PATH — nothing to do"
+    fi
     exit 0
   fi
-  if [ "$(gh_pr_list_open "$branch")" != "0" ]; then
+  # One read of the repo's open PRs serves this check and the same-root-cause
+  # list (step 4a). A failed read must stop here, before any state exists: read
+  # as "a PR is open" it made an expired gh login look like a clean sweep.
+  local open_prs
+  open_prs="$(gh_open_prs)" ||
+    die "phase-a: could not list open PRs in $(gh_repo) — is gh signed in and GitHub reachable? Not starting $key"
+  if printf '%s' "$open_prs" | jq -e --arg b "$branch" 'any(.[]; .headRefName == $b)' >/dev/null; then
     log "phase-a: an open PR for $branch already exists — nothing to do"
     exit 0
   fi
@@ -207,7 +235,7 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
 
   # -- 4. investigate (judgment, read-only; SPEC §8) ---------------------------
   local verdict open_runs
-  open_runs="$(rr_open_pr_runs "$key")"
+  open_runs="$(rr_open_pr_runs "$key" "$open_prs")"
   printf '%s\n' "$open_runs" >"$STATE_DIR/open_prs.json"
   verdict="$(CC_CONTRACT_JQ="$(contract_jq_verdict)" CC_JSON_SCHEMA="$(contract_schema_verdict)" cc 'Read,Grep,Glob' 20 \
     "$(fixsmith_root)/prompts/investigate.md" \
@@ -215,17 +243,40 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
     OPEN_PRS_JSON="$STATE_DIR/open_prs.json")"
   rr_set '.verdict' "$verdict"
 
+  # -- 5 (decision). deterministic gate: fix | suggest | escalate (SPEC §5 step 5) --
+  # Decided before step 4a, which needs the tier; acted on after it.
+  local gate tier gate_reason advisory
+  gate="$(gate_decide "$verdict")"
+  rr_set '.gate' "$gate"
+  tier="$(printf '%s' "$gate" | jq -r '.tier')"
+  gate_reason="$(printf '%s' "$gate" | jq -r '.reason')"
+  advisory="$(printf '%s' "$gate" | jq -r '.advisory_flags | join(", ")')"
+
   # -- 4a. same root cause as an open fixsmith PR → link, don't open another ------
   # Separate incidents (e.g. several Sentry groups) often share one bug. Only a
   # key from the open-PR list counts, so a hallucinated key can't hide an incident.
-  local dup dup_entry
+  # Linking parks the incident, so it answers to the gate as well (SPEC §12):
+  # a verdict below the suggestion floor is too unsure to link, and an incident
+  # that passes the auto-fix bar is not parked behind a PR nobody vouches for
+  # (a suggestion, or a run that escalated) — it gets its own reviewed fix.
+  local dup dup_entry="" dup_status superseded=""
   dup="$(printf '%s' "$verdict" | jq -r '.duplicate_of')"
   if [ -n "$dup" ]; then
     dup_entry="$(printf '%s' "$open_runs" | jq -c --arg k "$dup" 'map(select(.key == $k)) | first // empty')"
-    # The list was read before the (minutes-long) investigate call: re-check that
-    # the covering PR is still open right before relying on it.
-    # A failed lookup counts as not open: never link to a PR we can't confirm.
-    if [ -n "$dup_entry" ]; then
+    dup_status="$(printf '%s' "${dup_entry:-null}" | jq -r '.status // ""')"
+    if [ -z "$dup_entry" ]; then
+      log "WARN: phase-a: verdict names duplicate_of '$dup', which has no open fixsmith PR — ignoring it"
+    elif ! printf '%s' "$verdict" | jq -e --argjson s "${SUGGEST_THRESHOLD:-0.4}" '.confidence >= $s' >/dev/null; then
+      log "WARN: phase-a: verdict names duplicate_of '$dup' at confidence $(printf '%s' "$verdict" | jq -r '.confidence'), below SUGGEST_THRESHOLD — too unsure to link, handling $key on its own"
+      dup_entry=""
+    elif [ "$tier" = "fix" ] && { [ "$dup_status" = "suggested" ] || [ "$dup_status" = "escalated" ]; }; then
+      log "phase-a: $key passes the auto-fix bar and $dup's PR is not a reviewed fix (run status: $dup_status) — opening a fix instead of linking to it"
+      superseded="$dup_entry"
+      dup_entry=""
+    else
+      # The list was read before the (minutes-long) investigate call: re-check that
+      # the covering PR is still open right before relying on it.
+      # A failed lookup counts as not open: never link to a PR we can't confirm.
       local open_count
       open_count="$(gh_pr_list_open "${BRANCH_PREFIX}${dup}")" || open_count=0
       if [ "${open_count:-0}" = "0" ]; then
@@ -233,9 +284,7 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
         dup_entry=""
       fi
     fi
-    if [ -z "$dup_entry" ]; then
-      log "WARN: phase-a: verdict names duplicate_of '$dup', which has no open fixsmith PR — ignoring it"
-    else
+    if [ -n "$dup_entry" ]; then
       local dup_pr incident_url
       dup_pr="$(printf '%s' "$dup_entry" | jq -r '.pr.url // .pr.number')"
       incident_url="$(jq -r '.url' "$STATE_DIR/incident.json")"
@@ -257,13 +306,7 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
     fi
   fi
 
-  # -- 5. deterministic gate: fix | suggest | escalate (SPEC §5 step 5) ---------
-  local gate tier gate_reason advisory
-  gate="$(gate_decide "$verdict")"
-  rr_set '.gate' "$gate"
-  tier="$(printf '%s' "$gate" | jq -r '.tier')"
-  gate_reason="$(printf '%s' "$gate" | jq -r '.reason')"
-  advisory="$(printf '%s' "$gate" | jq -r '.advisory_flags | join(", ")')"
+  # -- 5 (action). escalate here; fix and suggest continue ----------------------
   if [ "$tier" = "escalate" ]; then
     log "phase-a: gate failed for $key: $gate_reason"
     ensure_ticket "$key" "$STATE_DIR/incident.json" "$verdict"
@@ -354,6 +397,10 @@ it with that in mind.
 
 "
   fi
+  local related_line=""
+  if [ -n "$superseded" ]; then
+    related_line=$'\n'"- Same root cause as: $(printf '%s' "$superseded" | jq -r '.pr.url // "#\(.pr.number)"') ($(printf '%s' "$superseded" | jq -r '.key'), run status: $(printf '%s' "$superseded" | jq -r '.status'))"
+  fi
   body="$(
     cat <<EOF
 ${notice}## What broke
@@ -367,7 +414,7 @@ $(printf '%s' "$fix_out" | jq -r '.notes')
 ## Links
 
 - Incident: $(jq -r '.url' "$STATE_DIR/incident.json")
-- Ticket: ${ticket_id}${ticket_url:+ (${ticket_url})}
+- Ticket: ${ticket_id}${ticket_url:+ (${ticket_url})}${related_line}
 
 _Draft PR opened by fixsmith for ${key}; merging stays a human decision._
 EOF
@@ -389,6 +436,12 @@ EOF
   else
     gh_pr_comment "${pr_url:-$pr_number}" "@coderabbitai review"
     rr_set '.status' 'awaiting_review'
+  fi
+  # Tell the weaker PR that shares this root cause where the reviewed fix is.
+  if [ -n "$superseded" ]; then
+    gh_pr_comment "$(printf '%s' "$superseded" | jq -r '.pr.number')" \
+      "fixsmith: $key has the same root cause and passed the auto-fix bar — see ${pr_url:-its draft PR}, which may supersede this one." ||
+      log "WARN: could not note $key on PR #$(printf '%s' "$superseded" | jq -r '.pr.number')"
   fi
   # Human reviewers last: best-effort, and never ahead of the CodeRabbit trigger.
   if [ -n "${PR_REVIEWERS:-}" ]; then
@@ -593,7 +646,7 @@ cmd_phase_b() { # <key> — SPEC §5 Phase B: resumable, bounded wait/triage/fix
   # A human may have closed or merged the PR (e.g. closing a duplicate). Stop
   # there instead of triaging and pushing to a PR nobody will merge.
   local pr_state
-  pr_state="$(gh pr view --json state "$pr_number" -R "$(gh_repo)" 2>/dev/null | jq -r '.state // ""' 2>/dev/null || true)"
+  pr_state="$(gh_pr_state "$pr_number")"
   case "$pr_state" in
     CLOSED)
       escalate__record "PR #$pr_number was closed without merging — review loop stopped"
@@ -702,24 +755,41 @@ scan_report_pending() {
 # in the newest triage post in SLACK_TRIAGE_CHANNEL, in the post's order; refs
 # are URLs, so phase-a routes each to its own source adapter).
 #
+# SCAN_MAX_PER_SWEEP caps the incidents a sweep *works on* (a phase-a child, so
+# model calls), not the ones it lists: the adapter is asked for up to
+# SCAN_LIST_LIMIT refs (default 100), and refs that need nothing — a run record
+# phase-a would not re-enter — are passed over without counting. Capping the
+# list instead starved the queue: with a cap of 1-2 the same handled incidents
+# sat at the head of every sweep and nothing behind them was ever reached
+# (SPEC §12).
+#
 # Runs that already escalated are skipped unless SCAN_RETRY_ESCALATED=1: a
 # recurring sweep would otherwise re-investigate every escalated incident on
 # every tick — a paid call each time, for a gate that will most likely fail the
 # same way. An explicit `phase-a <ref>` still retries them (SPEC §12).
+#
+# A `duplicate` run follows the PR that covers it, not that setting: while the
+# PR is open or merged the incident stays linked; once it was closed without
+# merging nothing covers the incident any more, so the sweep investigates it
+# again.
 cmd_scan() {
-  local src="${1:-sentry}" cap="${SCAN_MAX_PER_SWEEP:-5}" refs_json what post_json post_ts=""
+  local src="${1:-sentry}" cap="${SCAN_MAX_PER_SWEEP:-5}" fetch="${SCAN_LIST_LIMIT:-100}"
+  local refs_json what post_json post_ts=""
+  [[ "$cap" =~ ^[0-9]+$ ]] || die "scan: SCAN_MAX_PER_SWEEP must be a number, got: $cap"
+  [[ "$fetch" =~ ^[0-9]+$ ]] || die "scan: SCAN_LIST_LIMIT must be a number, got: $fetch"
+  [ "$fetch" -ge "$cap" ] || fetch="$cap"
   case "$src" in
     sentry)
       require_env SENTRY_ORG SENTRY_PROJECT SENTRY_AUTH_TOKEN
       local query="${SCAN_QUERY:-is:unresolved}"
       what="query '$query'"
-      refs_json="$("$(fixsmith_root)/adapters/source/sentry.sh" --list "$query" "$cap")" ||
+      refs_json="$("$(fixsmith_root)/adapters/source/sentry.sh" --list "$query" "$fetch")" ||
         die "scan: listing issues failed"
       ;;
     slack)
       require_env SLACK_BOT_TOKEN SLACK_TRIAGE_CHANNEL
       what="the triage post in $SLACK_TRIAGE_CHANNEL"
-      post_json="$("$(fixsmith_root)/adapters/source/slack.sh" --post "$cap")" ||
+      post_json="$("$(fixsmith_root)/adapters/source/slack.sh" --post "$fetch")" ||
         die "scan: reading the triage post failed"
       post_ts="$(printf '%s' "$post_json" | jq -r '.ts')"
       refs_json="$(printf '%s' "$post_json" | jq -c '.refs')"
@@ -732,27 +802,63 @@ cmd_scan() {
     log "scan: no issues matched $what — nothing to do"
     return 0
   fi
-  # The adapter asks the source for at most $cap refs, so a full batch means the
-  # list was truncated — ${#refs[@]} is what we took, never what matched. Saying
-  # "N matched" there reads as a total and hid a 500-issue backlog behind a
-  # constant "5 issue(s) matched". Only a short batch reveals a true total.
-  if [ "${#refs[@]}" -ge "$cap" ]; then
-    log "scan: taking the first $cap issue(s) from $what — SCAN_MAX_PER_SWEEP=$cap reached, more may match (this sweep sees only the head of the list)"
+  # A full list means the source may hold more than we asked for — ${#refs[@]}
+  # is then what we took, never what matched.
+  if [ "${#refs[@]}" -ge "$fetch" ]; then
+    log "scan: listed the first ${#refs[@]} issue(s) from $what — SCAN_LIST_LIMIT=$fetch reached, more may match"
   else
-    log "scan: ${#refs[@]} issue(s) matched $what (cap: $cap, not reached — this is the full set)"
+    log "scan: ${#refs[@]} issue(s) matched $what (this is the full set)"
   fi
-  local ref rc ok=0 escalated=0 failed=0 skipped=0 ref_key run_file
+  local ref rc ok=0 escalated=0 failed=0 skipped=0 handled=0 taken=0 left=0
+  local ref_key run_file run_status dup_pr dup_state
   local -a src_args
   for ref in "${refs[@]}"; do
-    if [ "${SCAN_RETRY_ESCALATED:-0}" != "1" ]; then
-      ref_key="$(scan_ref_key "$src" "$ref")"
-      run_file="$(rr_path "$ref_key")"
-      if [ -f "$run_file" ] && [[ "$(jq -r '.status' "$run_file")" =~ ^(escalated|duplicate)$ ]]; then
-        log "scan: $ref already $(jq -r '.status' "$run_file") ($(jq -r '.escalation.reason // .duplicate_of.key // "?"' "$run_file" | head -c 120)) — skipping; set SCAN_RETRY_ESCALATED=1 or run phase-a to retry"
-        skipped=$((skipped + 1))
-        continue
-      fi
+    if ! ref_key="$(scan_ref_key "$src" "$ref")"; then
+      failed=$((failed + 1))
+      log "WARN: scan: cannot derive an incident key for $ref — skipping it"
+      continue
     fi
+    run_file="$(rr_path "$ref_key")"
+    if [ -f "$run_file" ]; then
+      run_status="$(jq -r '.status' "$run_file")"
+      case "$run_status" in
+        escalated)
+          if [ "${SCAN_RETRY_ESCALATED:-0}" != "1" ]; then
+            log "scan: $ref already escalated ($(jq -r '.escalation.reason // "?"' "$run_file" | head -c 120)) — skipping; set SCAN_RETRY_ESCALATED=1 or run phase-a to retry"
+            skipped=$((skipped + 1))
+            continue
+          fi
+          ;;
+        duplicate)
+          dup_pr="$(jq -r '.duplicate_of.pr.number // 0' "$run_file")"
+          dup_state=""
+          if [ "$taken" -ge "$cap" ]; then # no lookup for a ref this sweep cannot take anyway
+            skipped=$((skipped + 1))
+            continue
+          fi
+          [ "$dup_pr" = "0" ] || dup_state="$(gh_pr_state "$dup_pr")"
+          if [ "$dup_state" = "CLOSED" ]; then
+            log "scan: $ref was linked to PR #$dup_pr ($(jq -r '.duplicate_of.key // "?"' "$run_file")), which was closed without merging — investigating it again"
+          else
+            [ -n "$dup_state" ] ||
+              log "WARN: scan: could not read the state of PR #$dup_pr, which covers $ref — leaving it linked"
+            log "scan: $ref already duplicate ($(jq -r '.duplicate_of.key // "?"' "$run_file"), PR #$dup_pr ${dup_state:-state unknown}) — skipping; run phase-a to retry"
+            skipped=$((skipped + 1))
+            continue
+          fi
+          ;;
+        *)
+          # phase-a would exit at its idempotency gate: nothing to work on.
+          handled=$((handled + 1))
+          continue
+          ;;
+      esac
+    fi
+    if [ "$taken" -ge "$cap" ]; then
+      left=$((left + 1))
+      continue
+    fi
+    taken=$((taken + 1))
     log "scan: processing $ref"
     src_args=()
     [ "$src" = "slack" ] || src_args=(--source "$src")
@@ -767,7 +873,9 @@ cmd_scan() {
         ;;
     esac
   done
-  log "scan: sweep complete — ok: $ok, escalated: $escalated, failed: $failed, skipped (escalated earlier): $skipped"
+  [ "$left" -eq 0 ] ||
+    log "scan: SCAN_MAX_PER_SWEEP=$cap reached — $left more issue(s) wait for the next sweep"
+  log "scan: sweep complete — ok: $ok, escalated: $escalated, failed: $failed, skipped (escalated earlier): $skipped, already handled: $handled"
   if [ "$src" = "slack" ] && [ "${SLACK_TRIAGE_REPLY:-0}" = "1" ] && [ -n "$post_ts" ]; then
     slack_triage_reply "$post_ts" "${refs[@]}" ||
       log "WARN: scan: posting the summary to the triage thread failed — will retry next sweep"

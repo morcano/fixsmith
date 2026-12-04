@@ -10,7 +10,7 @@ It contains: source, title, description, stack_traces (may be empty), links.
 The incident key is: ${INCIDENT_KEY}
 
 Open fixsmith pull requests for other incidents are listed at: ${OPEN_PRS_JSON}
-(a JSON array of {key, pr_title, root_cause, files, pr}; may be empty).
+(a JSON array of {key, status, pr_title, root_cause, files, pr}; may be empty).
 
 ## Steps
 

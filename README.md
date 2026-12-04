@@ -199,7 +199,9 @@ state/sentry-shop-4f2/
 
 Re-running any phase is safe: phase A exits 0 if the run record, branch,
 open PR, or a ticket tagged `<KEY>` already exists (an `escalated` run may be
-retried after you fix the surroundings); phase B resumes at the recorded
+retried after you fix the surroundings: a leftover branch without commits is
+cleared for the retry, one that holds commits is yours to publish or remove);
+phase B resumes at the recorded
 round; the report is idempotent once `done`. Nothing is ever created twice.
 
 A run stranded at an in-flight status by a crash (`phase_a`, `resolving`,
@@ -221,6 +223,10 @@ pass. A per-incident lock (`state/<key>/.lock`) makes overlapping ticks
 harmless: a key already being worked on is skipped, and a lock left by a
 killed process is taken over. Runs that already escalated are not retried by
 the sweep (set `SCAN_RETRY_ESCALATED=1`, or run `phase-a <ref>` by hand).
+An incident linked to another incident's PR as a duplicate stays linked while
+that PR is open or merged, and is investigated again if the PR is closed
+without merging. If `gh` cannot list the repo's open PRs (signed out, GitHub
+down), phase A fails loudly instead of skipping, so the tick exits 1.
 
 ### Scan sources (`SCAN_SOURCE`)
 
@@ -249,7 +255,10 @@ the sweep (set `SCAN_RETRY_ESCALATED=1`, or run `phase-a <ref>` by hand).
   nothing changed. Outcomes reached later in a tick (a review finishing) are
   posted by the next sweep that still sees the post within the lookback.
 
-Both are capped by `SCAN_MAX_PER_SWEEP`.
+Each sweep lists up to `SCAN_LIST_LIMIT` incidents (default 100) and works on
+at most `SCAN_MAX_PER_SWEEP` of them. Incidents that need nothing (already
+handled, escalated, linked as duplicates) are passed over without using up the
+cap, so a small cap still reaches new incidents further down the list.
 
 ### Running it from the Claude desktop app (scheduled task)
 
