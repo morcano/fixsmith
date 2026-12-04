@@ -390,6 +390,10 @@ EOF
     gh_pr_comment "${pr_url:-$pr_number}" "@coderabbitai review"
     rr_set '.status' 'awaiting_review'
   fi
+  # Human reviewers last: best-effort, and never ahead of the CodeRabbit trigger.
+  if [ -n "${PR_REVIEWERS:-}" ]; then
+    gh_pr_request_reviewers "$pr_number" "$PR_REVIEWERS"
+  fi
   # No longer in flight — disarm before returning, since `run` calls this
   # in-process and would otherwise carry the trap into phase-b.
   trap - INT TERM

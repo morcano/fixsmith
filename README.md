@@ -138,6 +138,7 @@ error (`die`) · `2` controlled escalation · `64` usage error.
 | `HARD_BLOCK_FLAGS` | `payments migration secrets` | risk flags that always escalate; the other flags are advisory (fix proceeds, PR labelled). Empty = none blocked |
 | `SUGGEST_MODE` / `SUGGEST_THRESHOLD` | `pr` / `0.4` | below the auto-fix bar but located and at least this confident → draft PR with a suggested patch, no review loop. `off` = strict two-way gate |
 | `REVIEW_LABEL` / `SUGGEST_LABEL` | `fixsmith:careful-review` / `fixsmith:suggestion` | PR labels for advisory flags / suggestions (created if missing; empty = no label) |
+| `PR_REVIEWERS` | — | GitHub logins and/or `org/team` to request review from on every PR fixsmith opens, comma-separated (e.g. `alice,bob,acme/backend`). Each is requested separately; a failure (PR author, no access) only warns. Empty = none |
 | `MAX_ROUNDS` | `3` | review-loop round cap |
 | `REVIEW_TIMEOUT_MIN` / `POLL_INTERVAL_SEC` | `30` / `60` | CodeRabbit polling |
 | `BUDGET_USD_PER_CALL` / `BUDGET_USD_PER_RUN` | `0` / `0` | hard spend caps; `0` = uncapped — set real caps on API-key auth only |

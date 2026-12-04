@@ -42,6 +42,7 @@ teardown() { fixsmith_test_teardown; }
 @test "phase-a DRY_RUN e2e (sentry): complete run.json, ends awaiting_review" {
   run "$PIPELINE" phase-a SHOP-4F2
   [ "$status" -eq 0 ]
+  [[ "$output" != *"requested_reviewers"* ]] # PR_REVIEWERS unset → no requests
 
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ -f "$RR_FILE" ]
@@ -169,6 +170,16 @@ EOF
   [[ "$output" == *"@coderabbitai"*"review"* ]]
   # every judgment call carries this run's hard-block/advisory split
   grep -Fq 'Advisory flags: auth, external_api.' "$TEST_TMP/claude.args"
+}
+
+@test "phase-a requests PR_REVIEWERS after opening the PR" {
+  export PR_REVIEWERS="alice,acme/backend"
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"DRY_RUN: gh api -X POST repos/acme/shop/pulls/0/requested_reviewers -f reviewers\[\]=alice"* ]]
+  [[ "$output" == *"team_reviewers\[\]=backend"* ]]
+  # after the CodeRabbit trigger, so a reviewer request can never hold it up
+  [[ "$output" == *"@coderabbitai"*"requested_reviewers"* ]]
 }
 
 @test "phase-a suggestion tier: draft PR with the patch, no review loop" {
