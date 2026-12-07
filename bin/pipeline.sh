@@ -137,7 +137,8 @@ ensure_ticket() {
     title="$(jq -r '.title' "$incident_file")"
     log "ensure_ticket: binding to existing $TRACKER ticket $tid"
     tracker::comment "$tid" "$body" || log "WARN: could not post verdict to ticket $tid"
-  elif tid="$(tracker::find_by_tag "$key")"; then
+  elif ticket_find_by_tag "$key"; then # dies when the lookup fails: no second ticket
+    tid="$TICKET_FOUND_ID"
     turl=""
     title="${TICKET_TITLE_PREFIX-[autopilot] }$(jq -r '.title' "$incident_file")"
     log "ensure_ticket: reusing ticket $tid tagged $key"
@@ -264,7 +265,9 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   fi
   # A retried run finds the ticket it created itself; only someone else's ticket
   # means the incident is already handled (ensure_ticket reuses ours).
-  if tid="$(tracker::find_by_tag "$key")"; then
+  # A failed lookup dies here, before any state exists.
+  if ticket_find_by_tag "$key"; then
+    tid="$TICKET_FOUND_ID"
     if [ -n "$prev_status" ] && [ "$tid" = "$prev_ticket" ]; then
       log "phase-a: ticket $tid tagged $key is this run's own — reusing it on retry"
     else

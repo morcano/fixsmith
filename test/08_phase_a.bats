@@ -209,6 +209,17 @@ EOF
   [[ "$output" == *"ticket 86d3p8vyr tagged sentry-shop-4f2 already exists"* ]]
 }
 
+@test "phase-a stops before any state when the tracker lookup fails" {
+  export TRACKER=clickup CLICKUP_LIST_ID=901100 DRY_RUN=0
+  cat >"$FAKE_CURL_MAP" <<EOF
+/list/901100/task||22
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"tracker lookup for a ticket tagged 'sentry-shop-4f2' failed"* ]]
+  [ ! -e "$STATE_ROOT/sentry-shop-4f2/run.json" ]
+}
+
 @test "phase-a gate fail: ticket + escalated + worktree and branch cleaned up" {
   cat >"$FAKE_CLAUDE_MAP" <<EOF
 investigating a production incident|$FIX/envelope_verdict_fail.json

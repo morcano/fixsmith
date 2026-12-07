@@ -305,6 +305,27 @@ EOF
   [ "$(tracker::find_by_tag sentry-shop-4f2)" = "86d3p8vyr" ]
   unset CLICKUP_TEAM_ID
   run tracker::find_by_tag sentry-shop-4f2
-  [ "$status" -ne 0 ]
+  [ "$status" -eq 2 ]
   [[ "$output" == *"needs CLICKUP_TEAM_ID"* ]]
+}
+
+@test "clickup tracker: a failed tag lookup is an error (2), not an absent ticket (1)" {
+  export DRY_RUN=0 CLICKUP_SPRINT_FOLDER_ID=7700 CLICKUP_TEAM_ID=9001
+  TRACKER=clickup tracker_load
+  cat >"$FAKE_CURL_MAP" <<EOF
+/list/901100/task|$FIX/clickup_task_list_empty.json|0
+/team/9001/task||22
+EOF
+  run tracker::find_by_tag sentry-shop-4f2
+  [ "$status" -eq 2 ]
+  # ticket_find_by_tag turns that into a stop instead of "no ticket"
+  run ticket_find_by_tag sentry-shop-4f2
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not assuming there is none"* ]]
+  cat >"$FAKE_CURL_MAP" <<EOF
+/list/901100/task|$FIX/clickup_task_list_empty.json|0
+/team/9001/task|$FIX/clickup_task_list_empty.json|0
+EOF
+  run ticket_find_by_tag sentry-shop-4f2
+  [ "$status" -eq 1 ]
 }

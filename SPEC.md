@@ -804,3 +804,8 @@ Append entries here instead of silently deviating from the spec. Format:
   die would leave a committed branch that step 1 never retries. Chose: a
   failed ticket creation at that stage only warns and the PR opens without a
   ticket (PR body says `Ticket: none`, Slack keeps the PR line).
+- [2026-12-07] `tracker::find_by_tag` conflated "no ticket" with "could not
+  look" (both exit 1), so a failed lookup could end in a second ticket for one
+  incident. It now exits 2 on a lookup error, and the core goes through
+  `ticket_find_by_tag`, which dies on it: phase A stops before writing state,
+  and at the `TICKET_WHEN=pr` stage the PR opens without a ticket.

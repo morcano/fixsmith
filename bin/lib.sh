@@ -908,6 +908,21 @@ risk_policy_text() {
 
 # ---------------------------------------------------------------- tracker ---
 
+# ticket_find_by_tag <tag> — exit 0 with the id in TICKET_FOUND_ID, exit 1 when
+# the tracker has none. Dies when the lookup itself failed: "could not look"
+# must never be read as "no ticket", or the incident gets a second ticket.
+# Call it directly, not in $(...), where a die would only end the substitution.
+ticket_find_by_tag() {
+  local rc=0
+  # shellcheck disable=SC2034 # the result: read by callers in bin/pipeline.sh
+  TICKET_FOUND_ID="$(tracker::find_by_tag "$1")" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) die "tracker lookup for a ticket tagged '$1' failed — not assuming there is none" ;;
+  esac
+}
+
 # tracker_load — source adapters/tracker/${TRACKER:-none}.sh and verify it
 # defines the full tracker::* interface:
 #   tracker::create_ticket <title> <body> <tag>  → {"id","url"} on stdout
@@ -915,6 +930,7 @@ risk_policy_text() {
 #   tracker::comment <id> <body>
 #   tracker::attach_file <id> <file-path>
 #   tracker::find_by_tag <tag>                   → ticket id | exit 1 if none
+#                                                | exit 2+ if it could not look
 #   tracker::link_pr <id> <pr-url>               PR link into the description
 #   tracker::notify <id> <text>                  comment that mentions the
 #                                                adapter's configured group
