@@ -132,6 +132,13 @@ error (`die`) · `2` controlled escalation · `64` usage error.
 | `SENTRY_ORG` / `SENTRY_PROJECT` / `SENTRY_AUTH_TOKEN` | — | Sentry source adapter (scope `event:read`); `SENTRY_PROJECT` is required by `scan` |
 | `TRACKER` | `none` | `clickup` \| `github` \| `none` (log-only, great for demos) |
 | `CLICKUP_TOKEN` / `CLICKUP_LIST_ID` | — | ClickUp source + tracker adapter |
+| `TICKET_WHEN` | `always` | `always` = a ticket for every investigated incident, escalated ones included; `pr` = only for incidents that get a PR |
+| `TICKET_TAGS` | — | extra tags on created tickets, comma-separated (the incident key is always a tag) |
+| `CLICKUP_ASSIGNEES` | — | numeric ClickUp user ids assigned to created tickets, comma-separated |
+| `CLICKUP_SPRINT_FOLDER_ID` | — | id of the Sprints folder: tickets are created in the sprint that spans today, `CLICKUP_LIST_ID` otherwise. Needs `CLICKUP_TEAM_ID` |
+| `TICKET_TITLE_PREFIX` | `[autopilot] ` | prefix of the tickets fixsmith creates |
+| `TICKET_NOTIFY` / `TICKET_NOTIFY_TEXT` | `0` / `Please review/approve` | `1` = after the PR is linked, comment on the ticket and mention the tracker's group |
+| `CLICKUP_TEAM_ID` / `CLICKUP_NOTIFY_GROUP_ID` | — | workspace id and user-group id (not the `@handle`) for that mention; each member of the group is mentioned, since ClickUp's API has no group mention |
 | `PROFILE` | `profiles/generic.env` | provides `TEST_CMD` / `LINT_CMD` (see `profiles/laravel.env`) |
 | `BASE_BRANCH` / `BRANCH_PREFIX` | `main` / `fix/` | branch `fix/<key>` is created from `origin/main` |
 | `CONF_THRESHOLD` | `0.8` | investigate confidence needed to auto-fix |
@@ -254,6 +261,9 @@ down), phase A fails loudly instead of skipping, so the tick exits 1.
   Each incident is announced once per outcome, and nothing is posted when
   nothing changed. Outcomes reached later in a tick (a review finishing) are
   posted by the next sweep that still sees the post within the lookback.
+  When the tracker returns ticket links (`TRACKER=clickup`), incidents with a
+  PR are listed by ticket instead of by PR: `SHOP-4F2 - <ticket title>`, with
+  the title linking to the ticket (which links the PR).
 
 Each sweep lists up to `SCAN_LIST_LIMIT` incidents (default 100) and works on
 at most `SCAN_MAX_PER_SWEEP` of them. Incidents that need nothing (already

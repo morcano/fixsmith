@@ -83,6 +83,82 @@ EOF
   [[ "$output" == *"DRY_RUN: curl -X POST"*"/task/86d3p8vyr/comment"* ]]
 }
 
+@test "phase-a links the PR from the ticket; no group ping unless TICKET_NOTIFY=1" {
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [[ "$(rr_get '.ticket.title')" == "[autopilot] "* ]]
+  [[ "$output" == *"tracker[none]: link_pr id='none-sentry-shop-4f2'"* ]]
+  [[ "$output" != *"tracker[none]: notify"* ]]
+}
+
+@test "phase-a TICKET_NOTIFY=1 pings the tracker's group after the PR is linked" {
+  export TICKET_NOTIFY=1 TICKET_NOTIFY_TEXT='Please take a look' TICKET_TITLE_PREFIX=''
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"link_pr id='none-sentry-shop-4f2'"*"notify id='none-sentry-shop-4f2' text='Please take a look'"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [[ "$(rr_get '.ticket.title')" != "[autopilot]"* ]] # the prefix is configurable
+  [ "$(rr_get '.status')" = "awaiting_review" ]
+}
+
+@test "phase-a (clickup): a ticket the incident arrived as gets the PR as a comment" {
+  export TRACKER=clickup CLICKUP_LIST_ID=901100
+  cat >"$FAKE_CURL_MAP" <<EOF
+/list/901100/task|$FIX/clickup_task_list_empty.json|0
+/task/86d3p8vyr/comment|$FIX/clickup_comments.json|0
+/task/86d3p8vyr|$FIX/clickup_task.json|0
+EOF
+  run "$PIPELINE" phase-a 'https://app.clickup.com/t/86d3p8vyr'
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"DRY_RUN: curl -X PUT"* ]] # a human's description is never rewritten
+  [[ "$output" == *'"comment_text": "Pull request: <pr-url>"'* ]]
+}
+
+@test "phase-a TICKET_WHEN=pr: the ticket is created only once a PR is about to open" {
+  export TICKET_WHEN=pr
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"TICKET_WHEN=pr — no ticket until a PR is about to open"*"push -u origin"*"tracker[none]: create_ticket"*"gh pr create"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.ticket.id')" = "none-sentry-shop-4f2" ]
+}
+
+@test "phase-a TICKET_WHEN=pr: an escalated incident gets no ticket" {
+  export TICKET_WHEN=pr
+  cat >"$FAKE_CLAUDE_MAP" <<EOF
+investigating a production incident|$FIX/envelope_verdict_fail.json
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 2 ]
+  [[ "$output" != *"create_ticket"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "escalated" ]
+  [ "$(rr_get '.ticket.id')" = "" ]
+}
+
+@test "phase-a TICKET_WHEN=pr: a tracker failure after the push still opens the PR" {
+  export TICKET_WHEN=pr TRACKER=clickup CLICKUP_SPRINT_FOLDER_ID=7700 CLICKUP_TEAM_ID=9001
+  unset CLICKUP_LIST_ID
+  cat >>"$FAKE_CURL_MAP" <<EOF
+/team/9001/task|$FIX/clickup_task_list_empty.json|0
+/folder/7700/list||22
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"could not create the ticket for sentry-shop-4f2 — opening the PR without one"*"gh pr create"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ] # not stranded behind its own branch
+  [ "$(rr_get '.ticket.id')" = "" ]
+}
+
+@test "phase-a rejects an unknown TICKET_WHEN" {
+  export TICKET_WHEN=sometimes
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"TICKET_WHEN must be 'always' or 'pr'"* ]]
+}
+
 @test "phase-a idempotency: existing non-escalated run.json exits 0" {
   rr_init sentry-shop-4f2
   rr_set '.status' 'awaiting_review'
@@ -131,6 +207,17 @@ EOF
   run "$PIPELINE" phase-a SHOP-4F2
   [ "$status" -eq 0 ]
   [[ "$output" == *"ticket 86d3p8vyr tagged sentry-shop-4f2 already exists"* ]]
+}
+
+@test "phase-a stops before any state when the tracker lookup fails" {
+  export TRACKER=clickup CLICKUP_LIST_ID=901100 DRY_RUN=0
+  cat >"$FAKE_CURL_MAP" <<EOF
+/list/901100/task||22
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"tracker lookup for a ticket tagged 'sentry-shop-4f2' failed"* ]]
+  [ ! -e "$STATE_ROOT/sentry-shop-4f2/run.json" ]
 }
 
 @test "phase-a gate fail: ticket + escalated + worktree and branch cleaned up" {

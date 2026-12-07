@@ -12,3 +12,5 @@ tracker::update_ticket() { github_issues__todo; }
 tracker::comment() { github_issues__todo; }
 tracker::attach_file() { github_issues__todo; }
 tracker::find_by_tag() { github_issues__todo; }
+tracker::link_pr() { github_issues__todo; }
+tracker::notify() { github_issues__todo; }

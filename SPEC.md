@@ -93,7 +93,7 @@ sentry-autopilot/
 │   ├── clickup.sh             # task + comments; extracts embedded Sentry links
 │   └── slack.sh               # optional, scan only: links in a triage post
 ├── adapters/tracker/
-│   ├── clickup.sh             # create_ticket / update_ticket / attach_file (curl)
+│   ├── clickup.sh             # create_ticket / update_ticket / attach_file / link_pr / notify (curl)
 │   ├── github_issues.sh       # optional alternative
 │   └── none.sh                # log-only (default for demos)
 ├── config/
@@ -222,7 +222,12 @@ the state dir, the branch suffix, the ticket tag, and the PR marker.
    (`incident.source == TRACKER`, e.g. a ClickUp bug ticket with `TRACKER=clickup`),
    bind to it and post the verdict + fix plan as a comment; otherwise
    `tracker::create_ticket` with incident link + root cause + fix plan. Either way,
-   `run.json.ticket` points at the canonical ticket.
+   `run.json.ticket` points at the canonical ticket. Created tickets are titled
+   `${TICKET_TITLE_PREFIX}` + incident title (default prefix `[autopilot] `).
+   `TICKET_WHEN=always` (default) ensures the ticket here and on the escalate and
+   duplicate paths; `TICKET_WHEN=pr` creates (or reuses by tag) a ticket only right
+   before step 9, after the push, so incidents that escalate or are linked as
+   duplicates get none. Binding to the incident's own ticket ignores `TICKET_WHEN`.
 7. **Fix** (judgment): `prompts/resolve_finding.md` with edit tools, input = verdict.
    Then bash runs `$LINT_CMD` and `$TEST_CMD` from the active profile; on failure →
    escalate (update ticket, status `escalated`, stop). If `VERIFY_CMD` is set (an
@@ -234,6 +239,13 @@ the state dir, the branch suffix, the ticket tag, and the PR marker.
    `${PR_TITLE_PREFIX}` + summary (e.g. `[Auto] Fix null guard in …`); body from a
    template: what broke (root cause), what was done (fix summary), incident + ticket
    links. Save PR number/URL to run.json.
+   **9a. Ticket ↔ PR** (bash, best-effort — a tracker failure only warns):
+   `tracker::link_pr` puts the PR URL at the top of the ticket's description; a
+   ticket the incident arrived as gets a `Pull request: <url>` comment instead, so a
+   human-written description is never rewritten. With `TICKET_NOTIFY=1`,
+   `tracker::notify <id> "$TICKET_NOTIFY_TEXT"` then comments on the ticket,
+   mentioning the group the adapter is configured with (ClickUp:
+   `CLICKUP_NOTIFY_GROUP_ID`; see §12 for how the group is mentioned).
 10. **Request review**: post `@coderabbitai review` as a PR comment — CodeRabbit skips
     auto-review for bot-authored PRs ("Bot user detected"), so the trigger is explicit
     and unconditional. Status → `awaiting_review`.
@@ -366,7 +378,7 @@ asked to respect is not a bound the model is guaranteed to respect.
 {
   "incident": {"source": "", "external_id": "", "key": "", "url": ""},
   "status": "phase_a|awaiting_review|resolving|reporting|done|escalated|suggested|duplicate",
-  "verdict": {}, "ticket": {"id": "", "url": ""}, "pr": {"number": 0, "url": ""},
+  "verdict": {}, "ticket": {"id": "", "url": "", "title": ""}, "pr": {"number": 0, "url": ""},
   "rounds": [{"n": 1, "digest": "sha256", "fixed": 0, "acked": 0, "commit": ""}],
   "escalation": null,
   "gate": null,
@@ -385,6 +397,11 @@ asked to respect is not a bound the model is guaranteed to respect.
 Optional `notify.slack` (absent until first set) holds the notice id the run
 was last announced with in the Slack triage thread (`escalated:<at>`,
 `pr:<url>`, `suggested:<url>`, `duplicate:<url>`, `done:<url>`); a scan posts a line only when the id changes.
+When the run has a PR and `ticket.url` is set, its line is
+`<incident id> - <ticket title>` (the title links to the ticket; ` (suggested patch)`
+or ` (review finished)` appended for those outcomes) and carries no PR link.
+Without a ticket link the PR line is used. `ticket.title` may be absent in run
+records written before it existed.
 
 ### 6.4 report narrative (write_report)
 
@@ -463,6 +480,13 @@ GITHUB_ORG= GITHUB_REPO= PROJECT_PATH=../your-app
 SENTRY_ORG= SENTRY_PROJECT= SENTRY_AUTH_TOKEN=
 TRACKER=none                # clickup | github | none
 CLICKUP_TOKEN= CLICKUP_LIST_ID=
+CLICKUP_ASSIGNEES=          # numeric user ids assigned to created tickets
+CLICKUP_SPRINT_FOLDER_ID=   # create tickets in the folder's current sprint (needs CLICKUP_TEAM_ID)
+TICKET_TAGS=                # extra tags on created tickets, comma-separated
+TICKET_WHEN=always          # always | pr (ticket only for incidents that get a PR)
+TICKET_TITLE_PREFIX="[autopilot] "
+TICKET_NOTIFY=0  TICKET_NOTIFY_TEXT="Please review/approve"   # group ping on the ticket
+CLICKUP_TEAM_ID= CLICKUP_NOTIFY_GROUP_ID=   # workspace id + user-group id to mention
 PROFILE=profiles/generic.env
 BASE_BRANCH=main  BRANCH_PREFIX=fix/  PR_TITLE_PREFIX=
 VERIFY_CMD=                 # optional second-opinion hook (local reviewer CLI)
@@ -752,3 +776,36 @@ Append entries here instead of silently deviating from the spec. Format:
   PRs for one cause on purpose — one vouched for, one not — cross-referenced.
   (f) `rr_open_pr_runs` made one `gh pr list` per past run on every incident and
   read a failed call as "not open"; it now filters against step 1's single read.
+- [2026-12-07] Tickets linked to PRs, ticket lines in the Slack thread, group
+  ping. (a) The tracker interface grew `tracker::link_pr` and `tracker::notify`;
+  both return non-zero instead of dying, because they run after the PR exists
+  and must not strand the run. (b) ClickUp's comment API documents mentions of
+  single users only (`{"type": "tag", "user": {"id": n}}`); no format for a
+  user-group mention is documented, and plain `@handle` text notifies nobody.
+  Chose the documented path: read the group's members (`GET /group`) and mention
+  each one, rather than ship an undocumented payload. The comment therefore
+  shows the members' names, not one `@group` chip. (c) "Create a ticket when a
+  PR is created" conflicts with step 5/6, which ticket every investigated
+  incident — kept that as the default and added `TICKET_WHEN=pr`. (d) The Slack
+  line drops the PR link only when the tracker returned a ticket URL, so
+  `TRACKER=none` setups keep the PR lines; escalated and duplicate lines are
+  unchanged.
+- [2026-12-07] Tags, assignees, current sprint. `tracker::create_ticket` keeps
+  its three arguments; the ClickUp adapter reads `TICKET_TAGS`,
+  `CLICKUP_ASSIGNEES` and `CLICKUP_SPRINT_FOLDER_ID` itself, so nothing
+  ClickUp-shaped reaches the core. ClickUp has no "current sprint" endpoint: a
+  sprint is a list in a folder, so the adapter picks the list whose
+  `start_date..due_date` spans now (the latest-started if several) and falls
+  back to `CLICKUP_LIST_ID` when none does or the folder cannot be read. Because
+  tickets then live in a different list every sprint, `tracker::find_by_tag`
+  (the idempotency gate) also searches the whole folder through the workspace
+  task filter, which needs `CLICKUP_TEAM_ID`.
+- [2026-12-07] `TICKET_WHEN=pr` creates the ticket after the push, where a
+  die would leave a committed branch that step 1 never retries. Chose: a
+  failed ticket creation at that stage only warns and the PR opens without a
+  ticket (PR body says `Ticket: none`, Slack keeps the PR line).
+- [2026-12-07] `tracker::find_by_tag` conflated "no ticket" with "could not
+  look" (both exit 1), so a failed lookup could end in a second ticket for one
+  incident. It now exits 2 on a lookup error, and the core goes through
+  `ticket_find_by_tag`, which dies on it: phase A stops before writing state,
+  and at the `TICKET_WHEN=pr` stage the PR opens without a ticket.

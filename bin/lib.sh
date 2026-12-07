@@ -333,7 +333,7 @@ rr_init() {
     incident: $incident,
     status: "phase_a",
     verdict: {},
-    ticket: {id: "", url: ""},
+    ticket: {id: "", url: "", title: ""},
     pr: {number: 0, url: ""},
     rounds: [],
     escalation: null,
@@ -908,6 +908,21 @@ risk_policy_text() {
 
 # ---------------------------------------------------------------- tracker ---
 
+# ticket_find_by_tag <tag> — exit 0 with the id in TICKET_FOUND_ID, exit 1 when
+# the tracker has none. Dies when the lookup itself failed: "could not look"
+# must never be read as "no ticket", or the incident gets a second ticket.
+# Call it directly, not in $(...), where a die would only end the substitution.
+ticket_find_by_tag() {
+  local rc=0
+  # shellcheck disable=SC2034 # the result: read by callers in bin/pipeline.sh
+  TICKET_FOUND_ID="$(tracker::find_by_tag "$1")" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) die "tracker lookup for a ticket tagged '$1' failed — not assuming there is none" ;;
+  esac
+}
+
 # tracker_load — source adapters/tracker/${TRACKER:-none}.sh and verify it
 # defines the full tracker::* interface:
 #   tracker::create_ticket <title> <body> <tag>  → {"id","url"} on stdout
@@ -915,6 +930,11 @@ risk_policy_text() {
 #   tracker::comment <id> <body>
 #   tracker::attach_file <id> <file-path>
 #   tracker::find_by_tag <tag>                   → ticket id | exit 1 if none
+#                                                | exit 2+ if it could not look
+#   tracker::link_pr <id> <pr-url>               PR link into the description
+#   tracker::notify <id> <text>                  comment that mentions the
+#                                                adapter's configured group
+# link_pr and notify are best-effort: they return non-zero instead of dying.
 tracker_load() {
   local name="${TRACKER:-none}" file fn
   [ "$name" = "github" ] && name="github_issues" # §9 enum → §4 file name
@@ -922,7 +942,7 @@ tracker_load() {
   [ -f "$file" ] || die "tracker_load: unknown tracker '$name' ($file not found)"
   # shellcheck source=/dev/null
   source "$file"
-  for fn in create_ticket update_ticket comment attach_file find_by_tag; do
+  for fn in create_ticket update_ticket comment attach_file find_by_tag link_pr notify; do
     declare -F "tracker::$fn" >/dev/null ||
       die "tracker_load: adapter '$name' is missing tracker::$fn"
   done
@@ -1135,6 +1155,8 @@ cc() {
 # current outcome, or nothing when there is nothing worth telling the channel
 # yet. The notice id changes only when the outcome does, so a run is announced
 # once per outcome however many sweeps re-read the same post.
+# A run with a PR and a linked tracker ticket is listed as
+# "<incident> - <ticket title>" (the title links to the ticket) instead of by PR.
 slack_triage_notice() {
   jq -r '
     def esc: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
@@ -1145,6 +1167,12 @@ slack_triage_notice() {
         "escalated:\(.escalation.at // "")\t:no_entry_sign: \($ref) — skipped: \((.escalation.reason // "no reason recorded") | .[0:200] | esc)"
       elif .status == "duplicate" and (.duplicate_of.pr.url // "") != "" then
         "duplicate:\(.duplicate_of.pr.url)\t:link: \($ref) — same root cause as \(.duplicate_of.key | esc), already covered by \(.duplicate_of.pr.url)"
+      elif (.status | IN("suggested", "awaiting_review", "resolving", "reporting", "done"))
+        and (.pr.url // "") != "" and (.ticket.url // "") != "" then
+        # A ticket with a link stands in for the PR: one plain line per incident.
+        (if .status == "suggested" then "suggested" elif .status == "done" then "done" else "pr" end) as $kind
+        | "\($kind):\(.pr.url)\t\($ref) - <\(.ticket.url)|\((.ticket.title // "") | if . == "" then "ticket" else . end | .[0:200] | esc)>"
+          + (if $kind == "suggested" then " (suggested patch)" elif $kind == "done" then " (review finished)" else "" end)
       elif .status == "suggested" and (.pr.url // "") != "" then
         "suggested:\(.pr.url)\t:bulb: \($ref) — suggested patch for a human (\((.gate.reason // "below the auto-fix bar") | .[0:160] | esc)): \(.pr.url)"
       elif (.status | IN("awaiting_review", "resolving", "reporting")) and (.pr.url // "") != "" then

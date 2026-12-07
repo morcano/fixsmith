@@ -103,15 +103,27 @@ run_cmd_in_wt() {
   (cd "$WT" && bash -c "$cmd") >"$STATE_DIR/logs/$label.log" 2>&1
 }
 
-# ensure_ticket <key> <incident-file> <verdict-json> — SPEC §5 step 6.
+# ensure_ticket <key> <incident-file> <verdict-json> [early|pr] — SPEC §5 step 6.
 # Binds when the incident already lives in the configured tracker; otherwise
 # reuses a ticket tagged <key> or creates one. Idempotent per §2.4.
+# With TICKET_WHEN=pr a ticket is only created (or reused by tag) at the "pr"
+# stage, right before the draft PR opens: incidents that escalate or turn out
+# to be duplicates get none. Binding to the incident's own ticket is unaffected.
 ensure_ticket() {
-  local key="$1" incident_file="$2" verdict="$3"
+  local key="$1" incident_file="$2" verdict="$3" stage="${4:-early}"
   local existing src tid turl body title incident_url resp
   existing="$(rr_get '.ticket.id')"
   if [ -n "$existing" ]; then
     log "ensure_ticket: already bound to $existing"
+    return 0
+  fi
+  case "${TICKET_WHEN:-always}" in
+    always | pr) ;;
+    *) die "ensure_ticket: TICKET_WHEN must be 'always' or 'pr' (got '${TICKET_WHEN}')" ;;
+  esac
+  if [ "${TICKET_WHEN:-always}" = "pr" ] && [ "$stage" != "pr" ] &&
+    [ "$(jq -r '.source' "$incident_file")" != "${TRACKER:-none}" ]; then
+    log "ensure_ticket: TICKET_WHEN=pr — no ticket until a PR is about to open"
     return 0
   fi
   body="$(printf '%s' "$verdict" | jq -r '
@@ -122,21 +134,60 @@ ensure_ticket() {
     # and post the verdict + fix plan as a comment.
     tid="$(jq -r '.external_id' "$incident_file")"
     turl="$(jq -r '.url' "$incident_file")"
+    title="$(jq -r '.title' "$incident_file")"
     log "ensure_ticket: binding to existing $TRACKER ticket $tid"
     tracker::comment "$tid" "$body" || log "WARN: could not post verdict to ticket $tid"
-  elif tid="$(tracker::find_by_tag "$key")"; then
+  elif ticket_find_by_tag "$key"; then # dies when the lookup fails: no second ticket
+    tid="$TICKET_FOUND_ID"
     turl=""
+    title="${TICKET_TITLE_PREFIX-[autopilot] }$(jq -r '.title' "$incident_file")"
     log "ensure_ticket: reusing ticket $tid tagged $key"
     tracker::comment "$tid" "$body" || log "WARN: could not post verdict to ticket $tid"
   else
-    title="[autopilot] $(jq -r '.title' "$incident_file")"
+    title="${TICKET_TITLE_PREFIX-[autopilot] }$(jq -r '.title' "$incident_file")"
     incident_url="$(jq -r '.url' "$incident_file")"
-    resp="$(tracker::create_ticket "$title" "Incident: $incident_url"$'\n\n'"$body" "$key")"
-    tid="$(printf '%s' "$resp" | jq -r '.id')"
+    # Explicit checks: the "pr" stage runs this where errexit is off.
+    resp="$(tracker::create_ticket "$title" "Incident: $incident_url"$'\n\n'"$body" "$key")" ||
+      die "ensure_ticket: could not create a ticket for $key"
+    tid="$(printf '%s' "$resp" | jq -r '.id // empty')"
+    [ -n "$tid" ] || die "ensure_ticket: the tracker returned no ticket id for $key"
     turl="$(printf '%s' "$resp" | jq -r '.url')"
     log "ensure_ticket: created ticket $tid"
   fi
-  rr_set '.ticket' "$(jq -n --arg id "$tid" --arg url "$turl" '{id: $id, url: $url}')"
+  rr_set '.ticket' "$(jq -n --arg id "$tid" --arg url "$turl" --arg title "$title" \
+    '{id: $id, url: $url, title: $title}')"
+}
+
+# ticket_after_pr <incident-file> <pr-url> — SPEC §5 step 9a. Link the new PR
+# from the run's ticket, then (TICKET_NOTIFY=1) ask the tracker adapter to ping
+# its configured group there. Best-effort: the PR exists either way, so a
+# tracker failure only warns. A ticket fixsmith created or tagged gets the link
+# in its description; a ticket a human wrote (the incident itself) gets a
+# comment, so their description is never rewritten.
+ticket_after_pr() {
+  local incident_file="$1" pr_url="$2" tid
+  tid="$(rr_get '.ticket.id')"
+  if [ -z "$tid" ]; then
+    log "ticket_after_pr: no ticket bound — nothing to link"
+    return 0
+  fi
+  # DRY_RUN has no PR URL; the adapters only log there, so show the step anyway.
+  [ -n "$pr_url" ] || [ "${DRY_RUN:-0}" != "1" ] || pr_url="<pr-url>"
+  if [ -z "$pr_url" ]; then
+    log "WARN: ticket_after_pr: no PR URL recorded — skipping the ticket link"
+  elif [ "$(jq -r '.source' "$incident_file")" = "${TRACKER:-none}" ]; then
+    # In a subshell: the adapter's comment dies on failure, and the run must
+    # still reach its final status.
+    (tracker::comment "$tid" "Pull request: $pr_url") ||
+      log "WARN: could not note the PR on ticket $tid"
+  else
+    tracker::link_pr "$tid" "$pr_url" ||
+      log "WARN: could not link the PR from ticket $tid"
+  fi
+  if [ "${TICKET_NOTIFY:-0}" = "1" ]; then
+    tracker::notify "$tid" "${TICKET_NOTIFY_TEXT:-Please review/approve}" ||
+      log "WARN: could not notify the group on ticket $tid"
+  fi
 }
 
 cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
@@ -214,7 +265,9 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   fi
   # A retried run finds the ticket it created itself; only someone else's ticket
   # means the incident is already handled (ensure_ticket reuses ours).
-  if tid="$(tracker::find_by_tag "$key")"; then
+  # A failed lookup dies here, before any state exists.
+  if ticket_find_by_tag "$key"; then
+    tid="$TICKET_FOUND_ID"
     if [ -n "$prev_status" ] && [ "$tid" = "$prev_ticket" ]; then
       log "phase-a: ticket $tid tagged $key is this run's own — reusing it on retry"
     else
@@ -391,6 +444,12 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   side_effect git -C "$WT" push -u origin "$branch"
 
   # -- 9. draft PR -----------------------------------------------------------------
+  # TICKET_WHEN=pr: the ticket is created here, once the branch is pushed. The
+  # branch now holds a commit, which a retry never touches (SPEC §12), so a
+  # tracker failure must not stop the run: the PR opens without a ticket. In a
+  # subshell because the adapter dies on failure; the ticket lands in run.json.
+  (ensure_ticket "$key" "$STATE_DIR/incident.json" "$verdict" pr) ||
+    log "WARN: phase-a: could not create the ticket for $key — opening the PR without one"
   local ticket_id ticket_url title body pr_url pr_number
   ticket_id="$(rr_get '.ticket.id')"
   ticket_url="$(rr_get '.ticket.url')"
@@ -434,7 +493,7 @@ $(printf '%s' "$fix_out" | jq -r '.notes')
 ## Links
 
 - Incident: $(jq -r '.url' "$STATE_DIR/incident.json")
-- Ticket: ${ticket_id}${ticket_url:+ (${ticket_url})}${related_line}
+- Ticket: ${ticket_id:-none}${ticket_url:+ (${ticket_url})}${related_line}
 
 _Draft PR opened by fixsmith for ${key}; merging stays a human decision._
 EOF
@@ -443,6 +502,9 @@ EOF
   pr_number="${pr_url##*/}"
   [[ "$pr_number" =~ ^[0-9]+$ ]] || pr_number=0
   rr_set '.pr' "$(jq -n --argjson n "$pr_number" --arg u "$pr_url" '{number: $n, url: $u}')"
+
+  # -- 9a. ticket ↔ PR: link the PR from the ticket, optional group ping ------------
+  ticket_after_pr "$STATE_DIR/incident.json" "$pr_url"
 
   # -- 10. labels; request review (fix) or stop (suggest) ----------------------------
   if [ "$tier" = "suggest" ] && [ -n "${SUGGEST_LABEL-fixsmith:suggestion}" ]; then
