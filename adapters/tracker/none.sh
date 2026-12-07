@@ -30,3 +30,13 @@ tracker::find_by_tag() { # <tag> → never found
   log "tracker[none]: find_by_tag tag='$1' → none"
   return 1
 }
+
+tracker::link_pr() { # <id> <pr-url>
+  [ $# -eq 2 ] || die "usage: tracker::link_pr <id> <pr-url>"
+  log "tracker[none]: link_pr id='$1' pr='$2'"
+}
+
+tracker::notify() { # <id> <text>
+  [ $# -eq 2 ] || die "usage: tracker::notify <id> <text>"
+  log "tracker[none]: notify id='$1' text='$2'"
+}

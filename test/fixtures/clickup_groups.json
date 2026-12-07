@@ -1,0 +1,14 @@
+{
+  "groups": [
+    {
+      "id": "4bfdfcec-6f4f-40a7-b0d6-22660d51d213",
+      "team_id": "9001",
+      "name": "Dev team",
+      "handle": "dev-team",
+      "members": [
+        {"id": 301, "username": "Ada", "email": "ada@example.com"},
+        {"id": 302, "username": "Grace", "email": "grace@example.com"}
+      ]
+    }
+  ]
+}

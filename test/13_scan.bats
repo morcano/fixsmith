@@ -290,6 +290,30 @@ reply_setup() {
   [ -z "$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")" ]
 }
 
+@test "triage-thread notice lists the ticket instead of the PR when one is linked" {
+  seed_run sentry-shop-4f2 awaiting_review \
+    '.pr = {number: 42, url: "https://github.com/acme/shop/pull/42"} | .incident.external_id = "SHOP-4F2"
+     | .incident.url = "https://acme.sentry.io/issues/SHOP-4F2"
+     | .ticket = {id: "86ttnew01", url: "https://app.clickup.com/t/86ttnew01", title: "[autopilot] Crash on <empty> cart"}'
+  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
+  [ "$out" = "pr:https://github.com/acme/shop/pull/42"$'\t'"<https://acme.sentry.io/issues/SHOP-4F2|SHOP-4F2> - <https://app.clickup.com/t/86ttnew01|[autopilot] Crash on &lt;empty&gt; cart>" ]
+  rr_set '.status' 'suggested'
+  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
+  [[ "$out" == "suggested:https://github.com/acme/shop/pull/42"$'\t'*"cart> (suggested patch)" ]]
+  rr_set '.status' 'done'
+  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
+  [[ "$out" == "done:"*"cart> (review finished)" ]]
+  [[ "$out" != *"github.com"*$'\t'*"github.com"* ]] # no PR link in the line itself
+}
+
+@test "triage-thread notice keeps the PR line when the ticket has no link" {
+  seed_run sentry-shop-4f2 awaiting_review \
+    '.pr = {number: 42, url: "https://github.com/acme/shop/pull/42"} | .incident.external_id = "SHOP-4F2"
+     | .ticket = {id: "none-sentry-shop-4f2", url: ""}'
+  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
+  [[ "$out" == *"draft PR opened: https://github.com/acme/shop/pull/42" ]]
+}
+
 @test "triage-thread notice links a duplicate to the PR that covers it" {
   seed_run sentry-shop-4f2 duplicate \
     '.incident.external_id = "SHOP-4F2" | .duplicate_of = {key: "sentry-shop-9z9", pr: {number: 77, url: "https://github.com/acme/shop/pull/77"}}'

@@ -1,0 +1,6 @@
+{
+  "id": "86ttnew01",
+  "name": "[autopilot] Checkout crashes on empty cart",
+  "markdown_description": "Pull request: https://github.com/acme/shop/pull/42\n\nIncident: https://acme.sentry.io/issues/SHOP-4F2",
+  "url": "https://app.clickup.com/t/86ttnew01"
+}
