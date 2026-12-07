@@ -17,6 +17,9 @@ All notable changes to fixsmith are documented here. The format follows
 - **Optional group ping on the ticket** (`TICKET_NOTIFY=1`). ClickUp: every
   member of `CLICKUP_NOTIFY_GROUP_ID` is mentioned in a comment
   (`TICKET_NOTIFY_TEXT`, default "Please review/approve").
+- **Tags, assignees and sprint for ClickUp tickets.** `TICKET_TAGS` adds tags,
+  `CLICKUP_ASSIGNEES` assigns users, and `CLICKUP_SPRINT_FOLDER_ID` creates the
+  ticket in the sprint that spans today.
 - `TICKET_TITLE_PREFIX` replaces the fixed `[autopilot] ` ticket prefix.
 
 ### Fixed

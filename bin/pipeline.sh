@@ -145,8 +145,11 @@ ensure_ticket() {
   else
     title="${TICKET_TITLE_PREFIX-[autopilot] }$(jq -r '.title' "$incident_file")"
     incident_url="$(jq -r '.url' "$incident_file")"
-    resp="$(tracker::create_ticket "$title" "Incident: $incident_url"$'\n\n'"$body" "$key")"
-    tid="$(printf '%s' "$resp" | jq -r '.id')"
+    # Explicit checks: the "pr" stage runs this where errexit is off.
+    resp="$(tracker::create_ticket "$title" "Incident: $incident_url"$'\n\n'"$body" "$key")" ||
+      die "ensure_ticket: could not create a ticket for $key"
+    tid="$(printf '%s' "$resp" | jq -r '.id // empty')"
+    [ -n "$tid" ] || die "ensure_ticket: the tracker returned no ticket id for $key"
     turl="$(printf '%s' "$resp" | jq -r '.url')"
     log "ensure_ticket: created ticket $tid"
   fi
@@ -438,8 +441,12 @@ cmd_phase_a() { # <src> <ref> <key> — SPEC §5 Phase A steps 1-10
   side_effect git -C "$WT" push -u origin "$branch"
 
   # -- 9. draft PR -----------------------------------------------------------------
-  # TICKET_WHEN=pr: the ticket is created here, once the branch is pushed.
-  ensure_ticket "$key" "$STATE_DIR/incident.json" "$verdict" pr
+  # TICKET_WHEN=pr: the ticket is created here, once the branch is pushed. The
+  # branch now holds a commit, which a retry never touches (SPEC §12), so a
+  # tracker failure must not stop the run: the PR opens without a ticket. In a
+  # subshell because the adapter dies on failure; the ticket lands in run.json.
+  (ensure_ticket "$key" "$STATE_DIR/incident.json" "$verdict" pr) ||
+    log "WARN: phase-a: could not create the ticket for $key — opening the PR without one"
   local ticket_id ticket_url title body pr_url pr_number
   ticket_id="$(rr_get '.ticket.id')"
   ticket_url="$(rr_get '.ticket.url')"
@@ -483,7 +490,7 @@ $(printf '%s' "$fix_out" | jq -r '.notes')
 ## Links
 
 - Incident: $(jq -r '.url' "$STATE_DIR/incident.json")
-- Ticket: ${ticket_id}${ticket_url:+ (${ticket_url})}${related_line}
+- Ticket: ${ticket_id:-none}${ticket_url:+ (${ticket_url})}${related_line}
 
 _Draft PR opened by fixsmith for ${key}; merging stays a human decision._
 EOF

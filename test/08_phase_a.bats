@@ -137,6 +137,21 @@ EOF
   [ "$(rr_get '.ticket.id')" = "" ]
 }
 
+@test "phase-a TICKET_WHEN=pr: a tracker failure after the push still opens the PR" {
+  export TICKET_WHEN=pr TRACKER=clickup CLICKUP_SPRINT_FOLDER_ID=7700 CLICKUP_TEAM_ID=9001
+  unset CLICKUP_LIST_ID
+  cat >>"$FAKE_CURL_MAP" <<EOF
+/team/9001/task|$FIX/clickup_task_list_empty.json|0
+/folder/7700/list||22
+EOF
+  run "$PIPELINE" phase-a SHOP-4F2
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"could not create the ticket for sentry-shop-4f2 — opening the PR without one"*"gh pr create"* ]]
+  RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
+  [ "$(rr_get '.status')" = "awaiting_review" ] # not stranded behind its own branch
+  [ "$(rr_get '.ticket.id')" = "" ]
+}
+
 @test "phase-a rejects an unknown TICKET_WHEN" {
   export TICKET_WHEN=sometimes
   run "$PIPELINE" phase-a SHOP-4F2

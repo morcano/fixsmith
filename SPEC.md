@@ -480,6 +480,9 @@ GITHUB_ORG= GITHUB_REPO= PROJECT_PATH=../your-app
 SENTRY_ORG= SENTRY_PROJECT= SENTRY_AUTH_TOKEN=
 TRACKER=none                # clickup | github | none
 CLICKUP_TOKEN= CLICKUP_LIST_ID=
+CLICKUP_ASSIGNEES=          # numeric user ids assigned to created tickets
+CLICKUP_SPRINT_FOLDER_ID=   # create tickets in the folder's current sprint (needs CLICKUP_TEAM_ID)
+TICKET_TAGS=                # extra tags on created tickets, comma-separated
 TICKET_WHEN=always          # always | pr (ticket only for incidents that get a PR)
 TICKET_TITLE_PREFIX="[autopilot] "
 TICKET_NOTIFY=0  TICKET_NOTIFY_TEXT="Please review/approve"   # group ping on the ticket
@@ -787,3 +790,17 @@ Append entries here instead of silently deviating from the spec. Format:
   line drops the PR link only when the tracker returned a ticket URL, so
   `TRACKER=none` setups keep the PR lines; escalated and duplicate lines are
   unchanged.
+- [2026-12-07] Tags, assignees, current sprint. `tracker::create_ticket` keeps
+  its three arguments; the ClickUp adapter reads `TICKET_TAGS`,
+  `CLICKUP_ASSIGNEES` and `CLICKUP_SPRINT_FOLDER_ID` itself, so nothing
+  ClickUp-shaped reaches the core. ClickUp has no "current sprint" endpoint: a
+  sprint is a list in a folder, so the adapter picks the list whose
+  `start_date..due_date` spans now (the latest-started if several) and falls
+  back to `CLICKUP_LIST_ID` when none does or the folder cannot be read. Because
+  tickets then live in a different list every sprint, `tracker::find_by_tag`
+  (the idempotency gate) also searches the whole folder through the workspace
+  task filter, which needs `CLICKUP_TEAM_ID`.
+- [2026-12-07] `TICKET_WHEN=pr` creates the ticket after the push, where a
+  die would leave a committed branch that step 1 never retries. Chose: a
+  failed ticket creation at that stage only warns and the PR opens without a
+  ticket (PR body says `Ticket: none`, Slack keeps the PR line).

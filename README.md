@@ -133,6 +133,9 @@ error (`die`) · `2` controlled escalation · `64` usage error.
 | `TRACKER` | `none` | `clickup` \| `github` \| `none` (log-only, great for demos) |
 | `CLICKUP_TOKEN` / `CLICKUP_LIST_ID` | — | ClickUp source + tracker adapter |
 | `TICKET_WHEN` | `always` | `always` = a ticket for every investigated incident, escalated ones included; `pr` = only for incidents that get a PR |
+| `TICKET_TAGS` | — | extra tags on created tickets, comma-separated (the incident key is always a tag) |
+| `CLICKUP_ASSIGNEES` | — | numeric ClickUp user ids assigned to created tickets, comma-separated |
+| `CLICKUP_SPRINT_FOLDER_ID` | — | id of the Sprints folder: tickets are created in the sprint that spans today, `CLICKUP_LIST_ID` otherwise. Needs `CLICKUP_TEAM_ID` |
 | `TICKET_TITLE_PREFIX` | `[autopilot] ` | prefix of the tickets fixsmith creates |
 | `TICKET_NOTIFY` / `TICKET_NOTIFY_TEXT` | `0` / `Please review/approve` | `1` = after the PR is linked, comment on the ticket and mention the tracker's group |
 | `CLICKUP_TEAM_ID` / `CLICKUP_NOTIFY_GROUP_ID` | — | workspace id and user-group id (not the `@handle`) for that mention; each member of the group is mentioned, since ClickUp's API has no group mention |

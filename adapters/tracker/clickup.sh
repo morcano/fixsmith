@@ -16,6 +16,10 @@
 #   GET  {api}/group?team_id=T&group_ids=G   → groups[].members[].id (user groups)
 #   POST {api}/task/{task_id}/comment        body: comment[] of {text} and
 #                                            {type: "tag", user: {id}} segments
+#   POST {api}/list/{list_id}/task           body also takes assignees[] (user ids)
+#   GET  {api}/folder/{folder_id}/list       → lists[] with start_date / due_date
+#                                            (ms timestamps; a sprint is a list)
+#   GET  {api}/team/{team_id}/task?project_ids[]=F&tags[]=X  find by tag in a folder
 # The comment API documents no mention of a user group as such (plain "@name"
 # text notifies nobody), so tracker::notify mentions each member of the group
 # (SPEC §12).
@@ -37,18 +41,66 @@ clickup__curl() { # <method> <path> [json-body]
   fi
 }
 
+# clickup__csv <value> → JSON array of the comma-separated items, trimmed,
+# empty ones dropped (tags may contain spaces, so only commas separate).
+clickup__csv() {
+  jq -cn --arg v "$1" '[$v | split(",")[] | gsub("^\\s+|\\s+$"; "") | select(. != "")]'
+}
+
+# clickup__current_sprint_list → id of the list in CLICKUP_SPRINT_FOLDER_ID whose
+# start_date..due_date spans now (the latest-started one if several do), or
+# nothing when no list does. Exit 1 when the folder cannot be read.
+clickup__current_sprint_list() {
+  local resp now
+  resp="$(clickup__curl GET "/folder/$CLICKUP_SPRINT_FOLDER_ID/list?archived=false")" || return 1
+  now="$(date +%s)000"
+  printf '%s' "$resp" | jq -r --argjson now "$now" '
+    [.lists[]?
+     | select(.start_date != null and .due_date != null)
+     | select((.start_date | tonumber) <= $now and $now <= (.due_date | tonumber))]
+    | sort_by(.start_date | tonumber) | last | .id // empty'
+}
+
+# clickup__target_list → the list a new ticket goes to: the current sprint when
+# CLICKUP_SPRINT_FOLDER_ID is set and one is running, else CLICKUP_LIST_ID.
+clickup__target_list() {
+  local id=""
+  if [ -n "${CLICKUP_SPRINT_FOLDER_ID:-}" ]; then
+    if id="$(clickup__current_sprint_list)" && [ -n "$id" ]; then
+      printf '%s\n' "$id"
+      return 0
+    fi
+    [ -n "${CLICKUP_LIST_ID:-}" ] ||
+      die "clickup tracker: no sprint in folder $CLICKUP_SPRINT_FOLDER_ID spans today (or it could not be read) and CLICKUP_LIST_ID is not set as a fallback"
+    log "WARN: clickup tracker: no sprint in folder $CLICKUP_SPRINT_FOLDER_ID spans today (or it could not be read) — using CLICKUP_LIST_ID"
+  fi
+  : "${CLICKUP_LIST_ID:?clickup tracker: CLICKUP_LIST_ID must be set}"
+  printf '%s\n' "$CLICKUP_LIST_ID"
+}
+
+# Extra tags come from TICKET_TAGS (comma-separated; the <tag> argument, the
+# incident key, is always first). Assignees come from CLICKUP_ASSIGNEES
+# (comma-separated numeric user ids).
 tracker::create_ticket() { # <title> <body> <tag> → {"id","url"}
   [ $# -eq 3 ] || die "usage: tracker::create_ticket <title> <body> <tag>"
-  : "${CLICKUP_LIST_ID:?clickup tracker: CLICKUP_LIST_ID must be set}"
-  local payload resp
+  local payload resp list tags assignees
+  tags="$(clickup__csv "${TICKET_TAGS:-}")"
+  assignees="$(clickup__csv "${CLICKUP_ASSIGNEES:-}")"
+  printf '%s' "$assignees" | jq -e 'all(.[]; test("^[0-9]+$"))' >/dev/null ||
+    die "clickup tracker: CLICKUP_ASSIGNEES must be comma-separated numeric user ids (got '${CLICKUP_ASSIGNEES}')"
+  # In a subshell ($(...)): a die inside it only ends the substitution.
+  list="$(clickup__target_list)" || die "clickup tracker: no list to create the ticket in"
+  [ -n "$list" ] || die "clickup tracker: no list to create the ticket in"
   payload="$(jq -n --arg name "$1" --arg desc "$2" --arg tag "$3" \
-    '{name: $name, description: $desc, tags: [$tag]}')"
+    --argjson tags "$tags" --argjson assignees "$assignees" \
+    '{name: $name, description: $desc, tags: ([$tag] + ($tags - [$tag]))}
+     + (if ($assignees | length) > 0 then {assignees: ($assignees | map(tonumber))} else {} end)')"
   if [ "${DRY_RUN:-0}" = "1" ]; then
-    log "DRY_RUN: curl -X POST $(clickup__api_base)/list/$CLICKUP_LIST_ID/task --data $payload"
+    log "DRY_RUN: curl -X POST $(clickup__api_base)/list/$list/task --data $payload"
     printf '{"id": "dry-run-ticket", "url": "https://dry.run/ticket"}\n'
     return 0
   fi
-  resp="$(clickup__curl POST "/list/$CLICKUP_LIST_ID/task" "$payload")" ||
+  resp="$(clickup__curl POST "/list/$list/task" "$payload")" ||
     die "clickup tracker: create_ticket failed"
   printf '%s' "$resp" | jq -e '.id != null' >/dev/null 2>&1 ||
     die "clickup tracker: unexpected create_ticket response: $(printf '%s' "$resp" | head -c 200)"
@@ -93,13 +145,26 @@ tracker::attach_file() { # <id> <file-path>
     die "clickup tracker: attach_file on $1 failed"
 }
 
+# Looks in CLICKUP_LIST_ID and, with CLICKUP_SPRINT_FOLDER_ID, in every list of
+# that folder (earlier sprints included) through the workspace task filter.
 tracker::find_by_tag() { # <tag> → task id on stdout | exit 1 when absent
   [ $# -eq 1 ] || die "usage: tracker::find_by_tag <tag>"
-  : "${CLICKUP_LIST_ID:?clickup tracker: CLICKUP_LIST_ID must be set}"
-  local resp id
-  resp="$(clickup__curl GET "/list/$CLICKUP_LIST_ID/task?tags%5B%5D=$1")" ||
-    die "clickup tracker: find_by_tag query failed"
-  id="$(printf '%s' "$resp" | jq -r '.tasks[0].id // empty')"
+  local resp id=""
+  if [ -z "${CLICKUP_SPRINT_FOLDER_ID:-}" ]; then
+    : "${CLICKUP_LIST_ID:?clickup tracker: CLICKUP_LIST_ID must be set}"
+  else
+    : "${CLICKUP_TEAM_ID:?clickup tracker: CLICKUP_SPRINT_FOLDER_ID needs CLICKUP_TEAM_ID (the workspace id) to find tickets across sprints}"
+  fi
+  if [ -n "${CLICKUP_LIST_ID:-}" ]; then
+    resp="$(clickup__curl GET "/list/$CLICKUP_LIST_ID/task?tags%5B%5D=$1")" ||
+      die "clickup tracker: find_by_tag query failed"
+    id="$(printf '%s' "$resp" | jq -r '.tasks[0].id // empty')"
+  fi
+  if [ -z "$id" ] && [ -n "${CLICKUP_SPRINT_FOLDER_ID:-}" ]; then
+    resp="$(clickup__curl GET "/team/$CLICKUP_TEAM_ID/task?project_ids%5B%5D=$CLICKUP_SPRINT_FOLDER_ID&tags%5B%5D=$1")" ||
+      die "clickup tracker: find_by_tag query in folder $CLICKUP_SPRINT_FOLDER_ID failed"
+    id="$(printf '%s' "$resp" | jq -r '.tasks[0].id // empty')"
+  fi
   [ -n "$id" ] || return 1
   printf '%s\n' "$id"
 }
@@ -116,12 +181,11 @@ tracker::link_pr() { # <id> <pr-url> — put the PR link at the top of the descr
     return 1
   }
   desc="$(printf '%s' "$resp" | jq -r '.markdown_description // .description // ""')" || return 1
-  case "$desc" in
-    *"$2"*)
-      log "clickup tracker: task $1 already links $2"
-      return 0
-      ;;
-  esac
+  # The exact line link_pr writes: a substring match would take PR 420 for PR 42.
+  if printf '%s\n' "$desc" | grep -Fxq -- "Pull request: $2"; then
+    log "clickup tracker: task $1 already links $2"
+    return 0
+  fi
   payload="$(jq -cn --arg url "$2" --arg desc "$desc" \
     '{markdown_content: ("Pull request: " + $url + (if $desc == "" then "" else "\n\n" + $desc end))}')"
   clickup__curl PUT "/task/$1" "$payload" >/dev/null || {
