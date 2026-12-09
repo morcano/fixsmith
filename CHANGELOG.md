@@ -6,6 +6,14 @@ All notable changes to fixsmith are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Slack triage-thread replies are one card per incident.** Title, a
+  divider, labelled links (incident source, ticket, GitHub PR; `—` when
+  absent), a divider, then the status (skipped and why, duplicate, suggested
+  patch, draft PR opened, review finished). Replaces the inline one-line
+  format; long replies are split at 10 cards per message.
+
 ### Added
 
 - **Tickets and PRs link both ways.** Once the draft PR opens, its URL is put

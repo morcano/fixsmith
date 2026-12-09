@@ -267,7 +267,7 @@ reply_setup() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"posted 1 update(s) to the triage thread"* ]]
   grep -F 'chat.postMessage' "$TEST_TMP/curl.log" | grep -Fq '"thread_ts":"3000000000.000008"'
-  grep -F 'chat.postMessage' "$TEST_TMP/curl.log" | grep -Fq 'SHOP-4F2> — skipped: phase A gate failed: risk flags: payments'
+  grep -F 'chat.postMessage' "$TEST_TMP/curl.log" | grep -Fq 'Skipped* — phase A gate failed: risk flags: payments'
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ "$(rr_get '.notify.slack')" = "escalated:2999-01-01T00:00:00Z" ]
   # the next sweep re-reads the same post but has nothing new to say
@@ -278,59 +278,105 @@ reply_setup() {
   ! grep -Fq 'chat.postMessage' "$TEST_TMP/curl.log"
 }
 
-@test "triage-thread notice covers an opened PR and a finished review" {
-  seed_run sentry-shop-4f2 awaiting_review \
-    '.pr = {number: 42, url: "https://github.com/acme/shop/pull/42"} | .incident.external_id = "SHOP-4F2"'
-  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
-  [[ "$out" == "pr:https://github.com/acme/shop/pull/42"$'\t'*"draft PR opened: https://github.com/acme/shop/pull/42" ]]
-  rr_set '.status' 'done'
-  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
-  [[ "$out" == "done:"*"review loop finished"* ]]
-  rr_set '.status' 'phase_a'
-  [ -z "$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")" ]
-}
+notice() { slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json"; }
+notice_links() { notice | jq -r '.blocks[2].text.text'; }
+notice_status() { notice | jq -r '.blocks[4].text.text'; }
 
-@test "triage-thread notice lists the ticket instead of the PR when one is linked" {
+@test "triage-thread notice is one card: title, divider, links, divider, status" {
   seed_run sentry-shop-4f2 awaiting_review \
     '.pr = {number: 42, url: "https://github.com/acme/shop/pull/42"} | .incident.external_id = "SHOP-4F2"
      | .incident.url = "https://acme.sentry.io/issues/SHOP-4F2"
      | .ticket = {id: "86ttnew01", url: "https://app.clickup.com/t/86ttnew01", title: "[autopilot] Crash on <empty> cart"}'
-  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
-  [ "$out" = "pr:https://github.com/acme/shop/pull/42"$'\t'"<https://acme.sentry.io/issues/SHOP-4F2|SHOP-4F2> - <https://app.clickup.com/t/86ttnew01|[autopilot] Crash on &lt;empty&gt; cart>" ]
-  rr_set '.status' 'suggested'
-  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
-  [[ "$out" == "suggested:https://github.com/acme/shop/pull/42"$'\t'*"cart> (suggested patch)" ]]
-  rr_set '.status' 'done'
-  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
-  [[ "$out" == "done:"*"cart> (review finished)" ]]
-  [[ "$out" != *"github.com"*$'\t'*"github.com"* ]] # no PR link in the line itself
+  export TRACKER=clickup
+  [ "$(notice | jq -r '.id')" = "pr:https://github.com/acme/shop/pull/42" ]
+  [ "$(notice | jq -c '[.blocks[].type]')" = '["header","divider","section","divider","section"]' ]
+  [ "$(notice | jq -r '.blocks[0].text.type')" = "plain_text" ]
+  [ "$(notice | jq -r '.blocks[0].text.text')" = "SHOP-4F2 — TypeError: Cannot read properties of undefined (reading 'total')" ]
+  expected="*Sentry:* <https://acme.sentry.io/issues/SHOP-4F2|SHOP-4F2>
+*ClickUp:* <https://app.clickup.com/t/86ttnew01|[autopilot] Crash on &lt;empty&gt; cart>
+*GitHub PR:* <https://github.com/acme/shop/pull/42|acme/shop#42>"
+  [ "$(notice_links)" = "$expected" ]
+  [ "$(notice_status)" = ":wrench: *Draft PR opened* — in review" ]
+  [ "$(notice | jq -r '.text')" = "SHOP-4F2: Draft PR opened — in review" ]
 }
 
-@test "triage-thread notice keeps the PR line when the ticket has no link" {
-  seed_run sentry-shop-4f2 awaiting_review \
-    '.pr = {number: 42, url: "https://github.com/acme/shop/pull/42"} | .incident.external_id = "SHOP-4F2"
-     | .ticket = {id: "none-sentry-shop-4f2", url: ""}'
-  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
-  [[ "$out" == *"draft PR opened: https://github.com/acme/shop/pull/42" ]]
+@test "triage-thread notice covers a finished review and says nothing mid-investigation" {
+  seed_run sentry-shop-4f2 done \
+    '.pr = {number: 42, url: "https://github.com/acme/shop/pull/42"} | .incident.external_id = "SHOP-4F2"'
+  [ "$(notice | jq -r '.id')" = "done:https://github.com/acme/shop/pull/42" ]
+  [ "$(notice_status)" = ":white_check_mark: *Review finished* — PR ready for a human" ]
+  rr_set '.status' 'phase_a'
+  [ -z "$(notice)" ]
+}
+
+@test "triage-thread notice shows a dash for a missing link and omits the ticket line without a tracker" {
+  seed_run sentry-shop-4f2 escalated \
+    '.escalation = {reason: "phase A gate failed: confidence 0.2 < threshold 0.6", at: "2999-01-01T00:00:00Z"}
+     | .incident.external_id = "SHOP-4F2" | .incident.url = "https://acme.sentry.io/issues/SHOP-4F2"'
+  export TRACKER=clickup
+  expected="*Sentry:* <https://acme.sentry.io/issues/SHOP-4F2|SHOP-4F2>
+*ClickUp:* —
+*GitHub PR:* —"
+  [ "$(notice_links)" = "$expected" ]
+  [ "$(notice_status)" = ":no_entry_sign: *Skipped* — phase A gate failed: confidence 0.2 &lt; threshold 0.6" ]
+  export TRACKER=none
+  [ "$(notice_links | wc -l | tr -d ' ')" = "2" ]
+  [[ "$(notice_links)" != *"None"* ]]
+  # a ticket without a link (TRACKER=none writes a local id) is a dash too
+  export TRACKER=github_issues
+  rr__update '.ticket = {id: "none-sentry-shop-4f2", url: ""}'
+  [[ "$(notice_links)" == *"*GitHub issue:* —"* ]]
+}
+
+@test "triage-thread notice labels the incident line by its source" {
+  seed_run sentry-shop-4f2 escalated \
+    '.escalation = {reason: "gate failed", at: "2999-01-01T00:00:00Z"} | .incident.source = "clickup"
+     | .incident.external_id = "86abc" | .incident.url = "https://app.clickup.com/t/86abc"'
+  [[ "$(notice_links)" == "*ClickUp:* <https://app.clickup.com/t/86abc|86abc>"* ]]
+  rr__update '.incident.source = "pager_duty"'
+  [[ "$(notice_links)" == "*Pager duty:* "* ]]
 }
 
 @test "triage-thread notice links a duplicate to the PR that covers it" {
   seed_run sentry-shop-4f2 duplicate \
     '.incident.external_id = "SHOP-4F2" | .duplicate_of = {key: "sentry-shop-9z9", pr: {number: 77, url: "https://github.com/acme/shop/pull/77"}}'
-  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
-  [[ "$out" == "duplicate:https://github.com/acme/shop/pull/77"$'\t'":link: "*"same root cause as sentry-shop-9z9, already covered by https://github.com/acme/shop/pull/77" ]]
+  [ "$(notice | jq -r '.id')" = "duplicate:https://github.com/acme/shop/pull/77" ]
+  [[ "$(notice_links)" == *"*GitHub PR:* <https://github.com/acme/shop/pull/77|acme/shop#77>" ]]
+  [ "$(notice_status)" = ":link: *Duplicate* — same root cause as sentry-shop-9z9, already covered by the PR above" ]
 }
 
 @test "triage-thread notice names advisory flags and suggested patches" {
   seed_run sentry-shop-4f2 awaiting_review \
     '.pr = {number: 42, url: "https://github.com/acme/shop/pull/42"} | .incident.external_id = "SHOP-4F2"
      | .gate = {tier: "fix", reason: "", blocked_flags: [], advisory_flags: ["auth"]}'
-  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
-  [[ "$out" == "pr:"*"draft PR opened (careful review: auth): https://github.com/acme/shop/pull/42" ]]
+  [ "$(notice_status)" = ":wrench: *Draft PR opened* — careful review: auth" ]
   rr_set '.status' 'suggested'
   rr_set '.gate' '{"tier": "suggest", "reason": "not auto-fixable; confidence 0.55 < threshold 0.8", "blocked_flags": [], "advisory_flags": []}'
-  out="$(slack_triage_notice "$STATE_ROOT/sentry-shop-4f2/run.json")"
-  [[ "$out" == "suggested:https://github.com/acme/shop/pull/42"$'\t'":bulb: "*"suggested patch for a human (not auto-fixable; confidence 0.55 &lt; threshold 0.8): https://github.com/acme/shop/pull/42" ]]
+  [ "$(notice | jq -r '.id')" = "suggested:https://github.com/acme/shop/pull/42" ]
+  [ "$(notice_status)" = ":bulb: *Suggested patch* — needs a human to finish (not auto-fixable; confidence 0.55 &lt; threshold 0.8)" ]
+}
+
+@test "triage-thread reply splits more than ten cards over several messages" {
+  reply_setup
+  export DRY_RUN=0 SCAN_MAX_PER_SWEEP=0
+  refs=()
+  for i in 01 02 03 04 05 06 07 08 09 10 11 12; do
+    seed_run "sentry-shop-$i" escalated \
+      ".escalation = {reason: \"gate failed\", at: \"2999-01-01T00:00:00Z\"} | .incident.external_id = \"SHOP-$i\""
+    refs+=("SHOP-$i")
+  done
+  run slack_triage_reply 3000000000.000008 "${refs[@]}"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"posted 12 update(s) to the triage thread"* ]]
+  [ "$(grep -c 'chat.postMessage' "$TEST_TMP/curl.log")" -eq 2 ]
+  # every message stays within Slack's 50-block limit
+  while IFS= read -r line; do
+    payload="{${line#*--data \{}"
+    payload="${payload% http*}"
+    [ "$(printf '%s' "$payload" | jq '.blocks | length')" -le 50 ]
+  done < <(grep 'chat.postMessage' "$TEST_TMP/curl.log")
+  RR_FILE="$STATE_ROOT/sentry-shop-12/run.json"
+  [ "$(rr_get '.notify.slack')" = "escalated:2999-01-01T00:00:00Z" ]
 }
 
 @test "triage-thread reply is off by default and only logged under DRY_RUN" {
@@ -344,7 +390,7 @@ reply_setup() {
   export SLACK_TRIAGE_REPLY=1 # DRY_RUN=1 from the test setup
   run "$PIPELINE" scan --source slack
   [ "$status" -eq 0 ]
-  [[ "$output" == *"DRY_RUN: curl -X POST"*"chat.postMessage"* ]]
+  [[ "$output" == *"DRY_RUN: curl -X POST"*"chat.postMessage"*'"blocks":[{"type":"header"'* ]]
   ! grep -Fq 'chat.postMessage' "$TEST_TMP/curl.log"
   RR_FILE="$STATE_ROOT/sentry-shop-4f2/run.json"
   [ "$(rr_get '.notify.slack // ""')" = "" ]

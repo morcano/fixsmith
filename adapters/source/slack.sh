@@ -2,7 +2,10 @@
 # Slack triage-post source (optional; SPEC §12 2026-12-01): discovery only.
 # usage: adapters/source/slack.sh --list <limit> → JSON array of refs on stdout
 #        adapters/source/slack.sh --post <limit> → {"ts": "<post ts>", "refs": [...]}
-#        adapters/source/slack.sh --reply <thread-ts>  (message text on stdin)
+#        adapters/source/slack.sh --reply <thread-ts> [blocks-json]
+#                                         (message text on stdin; with a Block
+#                                         Kit array it is the notification
+#                                         fallback and the blocks are shown)
 #
 # --reply is the one write: it posts a threaded reply under the triage post
 # (chat.postMessage, needs chat:write) and honours DRY_RUN=1 by logging it.
@@ -96,14 +99,21 @@ list_post() { # <limit> → {ts, refs}
   printf '%s' "$out" | jq -c --arg ts "$ts" --argjson n "$limit" '{ts: $ts, refs: .[0:$n]}'
 }
 
-# reply <thread-ts> — stdin: message text → a reply in the triage post's thread.
+# reply <thread-ts> [blocks-json] — stdin: message text → a reply in the triage
+# post's thread. With a Block Kit array (at most 50 blocks, Slack's limit per
+# message) the blocks are what the channel sees and the text is the fallback
+# for notifications and clients that cannot render blocks.
 reply() {
-  local thread_ts="$1" text payload resp
+  local thread_ts="$1" blocks="${2:-[]}" text payload resp
   [[ "$thread_ts" =~ ^[0-9]+\.[0-9]+$ ]] || die "slack adapter: --reply needs a message ts, got: $thread_ts"
   text="$(cat)"
   [ -n "$text" ] || die "slack adapter: --reply got an empty message"
+  printf '%s' "$blocks" | jq -e 'type == "array" and length <= 50' >/dev/null 2>&1 ||
+    die "slack adapter: --reply blocks must be a JSON array of at most 50 blocks"
   payload="$(jq -nc --arg c "$SLACK_TRIAGE_CHANNEL" --arg t "$thread_ts" --arg x "$text" \
-    '{channel: $c, thread_ts: $t, text: $x, unfurl_links: false, unfurl_media: false}')"
+    --argjson b "$blocks" \
+    '{channel: $c, thread_ts: $t, text: $x, unfurl_links: false, unfurl_media: false}
+     + (if ($b | length) > 0 then {blocks: $b} else {} end)')"
   if [ "${DRY_RUN:-0}" = "1" ]; then
     log "DRY_RUN: curl -X POST $API_BASE/chat.postMessage --data $payload"
     return 0
@@ -123,10 +133,11 @@ main() {
     --list) list_post "${2:-5}" | jq -c '.refs' ;;
     --post) list_post "${2:-5}" ;;
     --reply)
-      [ $# -eq 2 ] || die "usage: adapters/source/slack.sh --reply <thread-ts> (text on stdin)"
-      reply "$2"
+      [ $# -eq 2 ] || [ $# -eq 3 ] ||
+        die "usage: adapters/source/slack.sh --reply <thread-ts> [blocks-json] (text on stdin)"
+      reply "$2" "${3:-[]}"
       ;;
-    *) die "usage: adapters/source/slack.sh --list|--post [limit] | --reply <thread-ts>" ;;
+    *) die "usage: adapters/source/slack.sh --list|--post [limit] | --reply <thread-ts> [blocks-json]" ;;
   esac
 }
 

@@ -396,12 +396,27 @@ asked to respect is not a bound the model is guaranteed to respect.
 
 Optional `notify.slack` (absent until first set) holds the notice id the run
 was last announced with in the Slack triage thread (`escalated:<at>`,
-`pr:<url>`, `suggested:<url>`, `duplicate:<url>`, `done:<url>`); a scan posts a line only when the id changes.
-When the run has a PR and `ticket.url` is set, its line is
-`<incident id> - <ticket title>` (the title links to the ticket; ` (suggested patch)`
-or ` (review finished)` appended for those outcomes) and carries no PR link.
-Without a ticket link the PR line is used. `ticket.title` may be absent in run
-records written before it existed.
+`pr:<url>`, `suggested:<url>`, `duplicate:<url>`, `done:<url>`); a scan posts a card only when the id changes.
+Each announced run is one Block Kit card of five blocks:
+
+```
+header   <incident id> — <incident title>        (plain text, 150 chars max)
+divider
+section  *<Source>:* <link to the incident>
+         *<Tracker>:* <link to the ticket>       (line omitted when TRACKER=none)
+         *GitHub PR:* <owner/repo#n link>        (the covering PR for a duplicate)
+divider
+section  <emoji> *<Status>* — <detail>
+```
+
+A link the run does not have is shown as `—`. `<Source>` and `<Tracker>` are
+the display names of `incident.source` and `TRACKER`. Status is one of
+Skipped (the escalation reason), Duplicate, Suggested patch (the gate reason),
+Draft PR opened (advisory flags, if any) or Review finished. The title comes
+from `incident.json`; `ticket.title` may be absent in run records written
+before it existed (the link then reads "ticket"). A message carries at most
+10 cards (Slack's 50-block limit); more go out as further replies, and each
+message's `text` is a plain one-line-per-incident fallback.
 
 ### 6.4 report narrative (write_report)
 
@@ -725,6 +740,13 @@ Append entries here instead of silently deviating from the spec. Format:
   DRY_RUN. A failed post warns and is retried by the next sweep; it never
   fails the sweep. Outcomes reached by phase-b/report later in the same tick
   are announced by the next sweep that still sees the post.
+- [2026-12-09] Triage-thread replies were one inline line per incident and
+  hard to read with a dozen incidents. Each incident is now a Block Kit card
+  (§6.3): title, divider, labelled incident/ticket/PR links, divider, status.
+  `adapters/source/slack.sh --reply` takes the blocks as an optional third
+  argument and keeps stdin as the fallback text. Notice ids are unchanged, so
+  already-announced runs are not announced again. Replies over 10 cards are
+  split into several messages, each marked announced only after it posts.
 - [2026-12-02] Field report: on a real triage feed the §5 step-5 gate passed
   almost nothing. Every verdict was `auto_fixable: false`, and most carried
   auth/external_api flags; each condition vetoed alone, so lowering
