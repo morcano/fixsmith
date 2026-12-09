@@ -255,15 +255,27 @@ down), phase A fails loudly instead of skipping, so the tick exits 1.
   | `SLACK_TRIAGE_STOP_AT` | optional regex: ignore links after it, e.g. `Low items\|Held back` |
   | `SLACK_TRIAGE_REPLY` | `1` = reply in the triage post's thread (needs `chat:write`) |
 
-  With `SLACK_TRIAGE_REPLY=1`, each sweep posts one threaded reply under the
-  triage post listing what changed for its incidents: a draft PR opened, an
-  incident skipped (with the escalation reason), or a review loop finished.
-  Each incident is announced once per outcome, and nothing is posted when
-  nothing changed. Outcomes reached later in a tick (a review finishing) are
-  posted by the next sweep that still sees the post within the lookback.
-  When the tracker returns ticket links (`TRACKER=clickup`), incidents with a
-  PR are listed by ticket instead of by PR: `SHOP-4F2 - <ticket title>`, with
-  the title linking to the ticket (which links the PR).
+  With `SLACK_TRIAGE_REPLY=1`, each sweep replies in the triage post's thread
+  with one card per incident whose outcome changed: a draft PR opened, an
+  incident skipped (with the escalation reason), a duplicate of another PR, or
+  a review loop finished. Every card has the same shape:
+
+  ```
+  SHOP-4F2 — TypeError: Cannot read properties of undefined
+  ────────────────────────────────────────
+  Sentry: SHOP-4F2
+  ClickUp: [autopilot] TypeError: Cannot read properties…
+  GitHub PR: acme/shop#42
+  ────────────────────────────────────────
+  🔧 Draft PR opened — in review
+  ```
+
+  The link labels follow the incident's source and the configured `TRACKER`
+  (no ticket line with `TRACKER=none`); a link the run does not have shows as
+  `—`. Each incident is announced once per outcome, and nothing is posted
+  when nothing changed. Outcomes reached later in a tick (a review finishing)
+  are posted by the next sweep that still sees the post within the lookback.
+  More than 10 cards are split over several replies.
 
 Each sweep lists up to `SCAN_LIST_LIMIT` incidents (default 100) and works on
 at most `SCAN_MAX_PER_SWEEP` of them. Incidents that need nothing (already

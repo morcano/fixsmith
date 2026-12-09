@@ -1151,46 +1151,86 @@ cc() {
 
 # ------------------------------------------------ slack triage-thread replies
 
-# slack_triage_notice <run.json> → "<notice-id>\t<line>" for the run's
+# slack_triage_notice <run.json> → one compact JSON object for the run's
 # current outcome, or nothing when there is nothing worth telling the channel
-# yet. The notice id changes only when the outcome does, so a run is announced
+# yet:
+#   {"id": "<notice-id>", "text": "<one-line fallback>", "blocks": [5 blocks]}
+# The notice id changes only when the outcome does, so a run is announced
 # once per outcome however many sweeps re-read the same post.
-# A run with a PR and a linked tracker ticket is listed as
-# "<incident> - <ticket title>" (the title links to the ticket) instead of by PR.
+# The blocks are one incident's card (SPEC §6.3): a header with the title, a
+# divider, one labelled link per line (incident, ticket, PR; "—" when the run
+# has none), a divider, then the status. The labels come from the incident's
+# source and the configured TRACKER, so nothing here names a service a
+# deployment does not use; the ticket line is left out when TRACKER is none.
 slack_triage_notice() {
-  jq -r '
+  local run_file="$1" incident_file title=""
+  incident_file="$(dirname "$run_file")/incident.json"
+  if [ -f "$incident_file" ]; then
+    title="$(jq -r '.title // ""' "$incident_file" 2>/dev/null)" || title=""
+  fi
+  jq -c --arg title "$title" --arg tracker "${TRACKER:-none}" '
     def esc: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
-    (.incident.external_id // .incident.key | esc) as $id
+    def oneline: gsub("\\s+"; " ");
+    # Display names for the services with an adapter; anything else is shown
+    # under its adapter name ("pagerduty" → "Pagerduty").
+    def svc_name:
+      {"sentry": "Sentry", "clickup": "ClickUp", "github_issues": "GitHub issue"}[.]
+      // ((.[0:1] | ascii_upcase) + (.[1:] | gsub("_"; " ")));
+    def link($url; $text): if $url != "" then "<\($url)|\($text | esc)>" else "—" end;
+    # "owner/repo#42" for a GitHub pull URL, the URL itself otherwise.
+    def pr_text:
+      (capture("^https?://[^/]+/(?<repo>[^/]+/[^/]+)/pull/(?<n>[0-9]+)") | "\(.repo)#\(.n)") // .;
+    (.incident.external_id // .incident.key) as $id
     | (.incident.url // "") as $url
-    | (if $url != "" then "<\($url)|\($id)>" else $id end) as $ref
-    | if .status == "escalated" then
-        "escalated:\(.escalation.at // "")\t:no_entry_sign: \($ref) — skipped: \((.escalation.reason // "no reason recorded") | .[0:200] | esc)"
-      elif .status == "duplicate" and (.duplicate_of.pr.url // "") != "" then
-        "duplicate:\(.duplicate_of.pr.url)\t:link: \($ref) — same root cause as \(.duplicate_of.key | esc), already covered by \(.duplicate_of.pr.url)"
-      elif (.status | IN("suggested", "awaiting_review", "resolving", "reporting", "done"))
-        and (.pr.url // "") != "" and (.ticket.url // "") != "" then
-        # A ticket with a link stands in for the PR: one plain line per incident.
-        (if .status == "suggested" then "suggested" elif .status == "done" then "done" else "pr" end) as $kind
-        | "\($kind):\(.pr.url)\t\($ref) - <\(.ticket.url)|\((.ticket.title // "") | if . == "" then "ticket" else . end | .[0:200] | esc)>"
-          + (if $kind == "suggested" then " (suggested patch)" elif $kind == "done" then " (review finished)" else "" end)
-      elif .status == "suggested" and (.pr.url // "") != "" then
-        "suggested:\(.pr.url)\t:bulb: \($ref) — suggested patch for a human (\((.gate.reason // "below the auto-fix bar") | .[0:160] | esc)): \(.pr.url)"
-      elif (.status | IN("awaiting_review", "resolving", "reporting")) and (.pr.url // "") != "" then
-        "pr:\(.pr.url)\t:wrench: \($ref) — draft PR opened\(if ((.gate.advisory_flags // []) | length) > 0 then " (careful review: \(.gate.advisory_flags | join(", ")))" else "" end): \(.pr.url)"
-      elif .status == "done" and (.pr.url // "") != "" then
-        "done:\(.pr.url)\t:white_check_mark: \($ref) — review loop finished, PR ready for a human: \(.pr.url)"
-      else empty end
-  ' "$1"
+    | (.pr.url // "") as $pr
+    | (.duplicate_of.pr.url // "") as $dup
+    | (if .status == "escalated" then
+         {id: "escalated:\(.escalation.at // "")", pr: $pr, icon: ":no_entry_sign:", head: "Skipped",
+          detail: ((.escalation.reason // "no reason recorded") | oneline | .[0:200])}
+       elif .status == "duplicate" and $dup != "" then
+         {id: "duplicate:\($dup)", pr: $dup, icon: ":link:", head: "Duplicate",
+          detail: "same root cause as \(.duplicate_of.key), already covered by the PR above"}
+       elif .status == "suggested" and $pr != "" then
+         {id: "suggested:\($pr)", pr: $pr, icon: ":bulb:", head: "Suggested patch",
+          detail: "needs a human to finish (\((.gate.reason // "") | if . == "" then "below the auto-fix bar" else . end | oneline | .[0:160]))"}
+       elif (.status | IN("awaiting_review", "resolving", "reporting")) and $pr != "" then
+         {id: "pr:\($pr)", pr: $pr, icon: ":wrench:", head: "Draft PR opened",
+          detail: (if ((.gate.advisory_flags // []) | length) > 0
+                   then "careful review: \(.gate.advisory_flags | join(", "))" else "in review" end)}
+       elif .status == "done" and $pr != "" then
+         {id: "done:\($pr)", pr: $pr, icon: ":white_check_mark:", head: "Review finished",
+          detail: "PR ready for a human"}
+       else empty end) as $o
+    | ([ "*\(.incident.source // "incident" | svc_name):* \(link($url; $id))",
+         (if $tracker != "none" then
+            "*\($tracker | svc_name):* \(link(.ticket.url // ""; (.ticket.title // "") | if . == "" then "ticket" else oneline | .[0:200] end))"
+          else empty end),
+         "*GitHub PR:* \(link($o.pr; $o.pr | pr_text))"
+       ] | join("\n")) as $links
+    | {id: $o.id,
+       text: "\($id | esc): \($o.head) — \($o.detail | esc)",
+       blocks: [
+         {type: "header", text: {type: "plain_text", emoji: true,
+           text: (($id + (if $title != "" then " — " + $title else "" end)) | oneline | .[0:150])}},
+         {type: "divider"},
+         {type: "section", text: {type: "mrkdwn", text: $links}},
+         {type: "divider"},
+         {type: "section", text: {type: "mrkdwn", text: "\($o.icon) *\($o.head)* — \($o.detail | esc)"}}
+       ]}
+  ' "$run_file"
 }
 
-# slack_triage_reply <post-ts> <ref...> — post one threaded reply under the
-# triage post listing what changed for its incidents since the last reply
-# (SLACK_TRIAGE_REPLY=1). Each run records the notice it was announced with
-# (.notify.slack), so re-reading the post every sweep never repeats a line.
+# slack_triage_reply <post-ts> <ref...> — reply in the triage post's thread
+# with one card per incident whose outcome changed since the last reply
+# (SLACK_TRIAGE_REPLY=1). Slack accepts at most 50 blocks per message and a
+# card is 5, so a reply carries at most 10 cards and more go out as further
+# replies. Each run records the notice it was announced with (.notify.slack)
+# once its message is posted, so re-reading the post every sweep never repeats
+# a card and a failed message is retried by the next sweep.
 slack_triage_reply() {
-  local ts="$1" ref src key run_file notice id line text="" n=0
+  local ts="$1" ref src key run_file notice id n=0
   shift
-  local -a keys=() ids=()
+  local -a keys=() ids=() notices=()
   for ref in "$@"; do
     src="$(src_detect "$ref")"
     key="$(incident_key "$src" "$(src_external_id "$src" "$ref")")"
@@ -1198,28 +1238,36 @@ slack_triage_reply() {
     [ -f "$run_file" ] || continue
     notice="$(slack_triage_notice "$run_file")"
     [ -n "$notice" ] || continue
-    id="${notice%%$'\t'*}"
-    line="${notice#*$'\t'}"
+    id="$(printf '%s' "$notice" | jq -r '.id')"
     [ "$(jq -r '.notify.slack // ""' "$run_file")" != "$id" ] || continue
-    text+="${line}"$'\n'
     keys+=("$key")
     ids+=("$id")
+    notices+=("$notice")
     n=$((n + 1))
   done
   if [ "$n" -eq 0 ]; then
     log "scan: nothing new to post to the triage thread"
     return 0
   fi
-  printf 'fixsmith update:\n%s' "$text" |
-    "$(fixsmith_root)/adapters/source/slack.sh" --reply "$ts" || return 1
+  local start=0 end i text blocks per=10
+  while [ "$start" -lt "$n" ]; do
+    end=$((start + per))
+    [ "$end" -le "$n" ] || end="$n"
+    text="$(printf '%s\n' "${notices[@]:start:end-start}" | jq -rs '"fixsmith update:\n" + (map(.text) | join("\n"))')"
+    blocks="$(printf '%s\n' "${notices[@]:start:end-start}" | jq -cs 'map(.blocks) | add')"
+    printf '%s' "$text" |
+      "$(fixsmith_root)/adapters/source/slack.sh" --reply "$ts" "$blocks" || return 1
+    if [ "${DRY_RUN:-0}" != "1" ]; then
+      for ((i = start; i < end; i++)); do
+        rr_init "${keys[$i]}"
+        rr_set '.notify.slack' "$(jq -n --arg v "${ids[$i]}" '$v')"
+      done
+    fi
+    start="$end"
+  done
   if [ "${DRY_RUN:-0}" = "1" ]; then
     log "scan: DRY_RUN — not marking $n incident(s) as announced"
     return 0
   fi
-  local i
-  for i in "${!keys[@]}"; do
-    rr_init "${keys[$i]}"
-    rr_set '.notify.slack' "$(jq -n --arg v "${ids[$i]}" '$v')"
-  done
   log "scan: posted $n update(s) to the triage thread"
 }
