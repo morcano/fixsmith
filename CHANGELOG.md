@@ -19,9 +19,8 @@ All notable changes to fixsmith are documented here. The format follows
 - **Tickets and PRs link both ways.** Once the draft PR opens, its URL is put
   at the top of the ticket's description (a comment on tickets a human wrote).
   `TICKET_WHEN=pr` creates tickets only for incidents that get a PR.
-- **Ticket lines in the Slack triage thread.** With a tracker that returns
-  ticket links, incidents with a PR are listed as
-  `<incident id> - <ticket title>`, linked to the ticket, instead of by PR.
+- **Tickets in the Slack triage thread.** With a tracker that returns ticket
+  links, each incident's reply links its ticket by title.
 - **Optional group ping on the ticket** (`TICKET_NOTIFY=1`). ClickUp: every
   member of `CLICKUP_NOTIFY_GROUP_ID` is mentioned in a comment
   (`TICKET_NOTIFY_TEXT`, default "Please review/approve").
